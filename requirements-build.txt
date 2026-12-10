@@ -1,0 +1,2 @@
+-r requirements-qr.txt
+pyinstaller>=5.13,<7
