@@ -3,7 +3,10 @@
 | 现象 | 检查与处理 |
 | --- | --- |
 | SSH 连不上，是否被占用？ | SSH 支持多个会话。先核对 IP、22/2222 端口、同热点可达性及板端 sshd。一般不是“占用” |
+| 修改配置后重开丢失 | SSH 字段修改后自动保存，关闭窗口时再次写入；无需点击连接，也不要求小车在线。Windows 配置保存在当前用户的 `HKEY_CURRENT_USER\Software\QClab\AKA Studio`，只记录连接参数与文件路径，不复制私钥或保存密码 |
+| 私钥文件不存在 | 在“私钥路径”填写已有私钥的实际文件路径；软件不会自动生成或替换已有密钥 |
 | `Host key verification failed` | 用可信串口重新核对主机指纹，再更新专用 known_hosts；不要关闭严格校验绕过 |
+| 已有 known_hosts 仍校验失败 | 如果原记录使用 HostKeyAlias，需填写完全相同的“主机密钥别名”。留空会按当前主机地址查找记录 |
 | `Permission denied (publickey)` | 检查用户名、私钥与 authorized_keys 是否对应，文件权限及带口令密钥的 ssh-agent 状态 |
 | 组件上传失败 | 同时核对 `scp.exe`、板端 SFTP 支持、可写 `/tmp` 和剩余空间 |
 | Linux 没有图像 | 检查 `/dev/video0`、FFmpeg 和 640×480 MJPEG；退出其他占用相机的程序 |

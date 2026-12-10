@@ -122,6 +122,39 @@ class KeyboardUI(unittest.TestCase):
             app.removeEventFilter(w);w.ready=False;w.close()
 
 
+class ConnectionSettings(unittest.TestCase):
+    def test_edit_without_connect_and_close_restore_all_fields(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from app import QApplication, Window
+        from PySide6.QtCore import QSettings
+        from PySide6.QtTest import QTest
+        application = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            filename = str(Path(folder)/'settings.ini')
+            factory = lambda *_: QSettings(filename,QSettings.IniFormat)
+            with patch('app.QSettings',side_effect=factory):
+                window = Window()
+                expected = dict(host='robot.local',user='operator',key='D:/keys/test',
+                                root='/mnt/data/robot',known='D:/keys/known_hosts',alias='robot-trusted')
+                for name,value in expected.items():getattr(window,name).setText(value)
+                window.port.setValue(2222)
+                QTest.qWait(350)
+                saved = factory()
+                for name,value in expected.items():self.assertEqual(saved.value(name),value)
+                # Closing must also flush edits made within the debounce interval.
+                window.alias.setText('robot-updated');expected['alias']='robot-updated'
+                window.close()
+                restored = Window()
+                try:
+                    for name,value in expected.items():self.assertEqual(getattr(restored,name).text(),value)
+                    self.assertEqual(restored.port.value(),2222)
+                    self.assertIsNone(restored.proc)
+                    self.assertIsNone(restored.boot_job)
+                finally:restored.close()
+
+
 class Profiles(unittest.TestCase):
     def test_qr_only_imports_address(self):
         self.assertEqual(decode_profile('aka00://172.20.10.2:22?user=root')['host'], '172.20.10.2')

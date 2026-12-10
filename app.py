@@ -57,6 +57,10 @@ class Window(QMainWindow):
         self.setWindowIcon(QIcon(str(HERE / 'logo.ico')))
         self.resize(1220, 810)
         self.settings = QSettings('QClab', 'AKA Studio')
+        self.settings_timer = QTimer(self)
+        self.settings_timer.setSingleShot(True)
+        self.settings_timer.setInterval(250)
+        self.settings_timer.timeout.connect(self.save_connection_settings)
         self.proc = None; self.terminal = None; self.serial = None
         self.preflight = None; self.connect_cancelled = False; self.closing = False
         self.boot_job = None; self.worker_remote = ''
@@ -145,10 +149,14 @@ class Window(QMainWindow):
         b = self.page(); form = QFormLayout()
         self.host = QLineEdit(self.settings.value('host', '172.20.10.2'))
         self.port = QSpinBox(); self.port.setRange(1,65535); self.port.setValue(int(self.settings.value('port',2222)))
-        self.user = QLineEdit('root'); self.key = QLineEdit(str(WORK / 'id_ed25519'))
-        self.root = QLineEdit('/mnt/data/aka-studio')
-        self.known = QLineEdit(str(WORK / 'known_hosts'))
-        self.alias = QLineEdit('')
+        self.user = QLineEdit(self.settings.value('user','root'))
+        self.key = QLineEdit(self.settings.value('key',str(WORK / 'id_ed25519')))
+        self.root = QLineEdit(self.settings.value('root','/mnt/data/aka-studio'))
+        self.known = QLineEdit(self.settings.value('known',str(WORK / 'known_hosts')))
+        self.alias = QLineEdit(self.settings.value('alias',''))
+        for name in ('host','user','key','root','known','alias'):
+            getattr(self,name).textChanged.connect(lambda _text:self.settings_timer.start())
+        self.port.valueChanged.connect(lambda _value:self.settings_timer.start())
         for name, widget in [('主机地址',self.host),('SSH 端口',self.port),('用户名',self.user),('私钥路径',self.key),('板端应用目录',self.root),('known_hosts',self.known),('主机密钥别名',self.alias)]: form.addRow(name,widget)
         box = QGroupBox('SSH 连接'); box.setLayout(form); b.addWidget(box)
         row = QHBoxLayout(); row.addWidget(self.button('连接 SSH',self.connect_ssh,True)); row.addWidget(self.button('断开',self.disconnect)); row.addWidget(self.button('导入配置 / 二维码图片',self.import_profile)); row.addWidget(self.button('摄像头扫码',self.scan_camera)); b.addLayout(row)
@@ -204,9 +212,21 @@ class Window(QMainWindow):
         if self.alias.text():args+=['-o','HostKeyAlias='+self.alias.text()]
         return args+[self.user.text()+'@'+self.host.text()]
 
+    def save_connection_settings(self):
+        self.settings_timer.stop()
+        for name in ('host','user','key','root','known','alias'):
+            self.settings.setValue(name,getattr(self,name).text())
+        self.settings.setValue('port',self.port.value())
+        self.settings.sync()
+
     def connect_ssh(self):
         if self.proc or self.preflight:return
+        self.save_connection_settings()
         try:
+            if self.key.text() and not Path(self.key.text()).is_file():
+                raise ValueError('私钥文件不存在，请在连接设备页面填写已有私钥的实际路径：'+self.key.text())
+            if self.known.text() and not Path(self.known.text()).is_file():
+                raise ValueError('known_hosts 文件不存在，请选择已核验的主机记录文件：'+self.known.text())
             args=self.ssh_args()
             helper=HERE/'aka-infer-worker'
             if not helper.is_file():
@@ -215,7 +235,6 @@ class Window(QMainWindow):
             self.worker_remote='/tmp/aka-infer-worker-'+hashlib.sha256(helper.read_bytes()).hexdigest()[:16]
         except Exception as e:self.fail(str(e));return
         self.connect_cancelled=False
-        self.settings.setValue('host',self.host.text());self.settings.setValue('port',self.port.value())
         check=QProcess(self);self.preflight=check
         check.finished.connect(lambda code,status:self.worker_checked(code,check))
         check.errorOccurred.connect(lambda e:self.message('SSH 检查：'+check.errorString()))
@@ -470,6 +489,7 @@ class Window(QMainWindow):
                 self.apply_profile(text)
             except Exception as e:self.fail(str(e))
     def closeEvent(self,event):
+        self.save_connection_settings()
         self.closing=True;self.connect_cancelled=True
         if self.boot_job and self.boot_job.isRunning():
             self.boot_job.cancel.set()
