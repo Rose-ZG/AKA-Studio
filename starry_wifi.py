@@ -14,6 +14,13 @@ import re
 NETWORK_SSID = ""
 # Change this path or use --config if Linux saves profiles elsewhere.
 CONFIG_PATH = "/etc/wpa_supplicant.conf"
+DEPLOYED_CONFIG_PATH = "/etc/aka-studio/wpa_supplicant.conf"
+
+
+def default_config_path():
+    """Prefer a configuration delivered by AKA Studio when it exists."""
+    deployed = Path(DEPLOYED_CONFIG_PATH)
+    return str(deployed) if deployed.is_file() else CONFIG_PATH
 
 
 def value_bytes(value):
@@ -106,7 +113,7 @@ def connect(ssid_bytes, pmk):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ssid', default=NETWORK_SSID or None, help='exact saved network name')
-    parser.add_argument('--config', default=CONFIG_PATH, help='saved wpa_supplicant configuration path')
+    parser.add_argument('--config', default=default_config_path(), help='saved wpa_supplicant configuration path')
     parser.add_argument('--check', action='store_true', help='validate the profile only; do not connect')
     args = parser.parse_args(argv)
     try:

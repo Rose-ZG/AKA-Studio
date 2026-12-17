@@ -93,7 +93,7 @@ class Window(QMainWindow):
         logo = QLabel('AKA Studio'); logo.setObjectName('brand'); sl.addWidget(logo)
         subtitle = QLabel('机器人工作空间'); subtitle.setObjectName('muted'); sl.addWidget(subtitle)
         sl.addSpacing(28)
-        self.nav = QListWidget(); self.nav.addItems(['总览与画面', '连接设备', '运动控制', '系统终端', '机器人 · 3D'])
+        self.nav = QListWidget(); self.nav.addItems(['控制台', '设备', '网络', '结构', '终端'])
         sl.addWidget(self.nav); sl.addStretch()
         self.connection = QLabel('●  未连接'); self.connection.setWordWrap(True); sl.addWidget(self.connection)
         self.theme_selector=QComboBox();self.theme_selector.addItems(list(THEMES));sl.addWidget(QLabel('界面风格'));sl.addWidget(self.theme_selector)
@@ -108,7 +108,7 @@ class Window(QMainWindow):
         top = QHBoxLayout(); self.heading = QLabel('总览与画面'); self.heading.setObjectName('heading'); top.addWidget(self.heading); top.addStretch()
         emergency = QPushButton('■  停止实时控制'); emergency.setObjectName('stop'); emergency.clicked.connect(self.stop_all); top.addWidget(emergency); rl.addLayout(top)
         self.pages = QStackedWidget(); rl.addWidget(self.pages)
-        self.make_overview(); self.make_connection(); self.make_control(); self.make_terminal()
+        self.make_overview(); self.make_connection(); self.make_network(); self.make_control(); self.make_terminal()
         self.explorer=RobotExplorer();self.pages.addWidget(self.explorer)
         self.nav.currentRowChanged.connect(self.select_page); self.nav.setCurrentRow(0)
         layout.addWidget(right)
@@ -117,7 +117,7 @@ class Window(QMainWindow):
         self.serial_timer = QTimer(self); self.serial_timer.setInterval(60); self.serial_timer.timeout.connect(self.read_serial); self.serial_timer.start()
         self.last_frame = 0
         self.stale_timer = QTimer(self); self.stale_timer.setInterval(1000); self.stale_timer.timeout.connect(self.frame_age); self.stale_timer.start()
-        self.theme_selector.setCurrentText(self.settings.value('theme','雾银晨光'))
+        self.theme_selector.setCurrentText(self.settings.value('theme','浅雾'))
         self.theme_selector.currentTextChanged.connect(self.apply_theme)
         self.apply_theme(self.theme_selector.currentText())
 
@@ -205,6 +205,91 @@ class Window(QMainWindow):
         row.addWidget(self.button('刷新串口',self.refresh_ports)); row.addWidget(self.button('打开串口',self.open_serial)); row.addWidget(self.button('关闭串口',self.close_serial)); b.addLayout(row)
         note=QLabel('串口：115200 / 8N1，DTR、RTS 关闭。用于主控登录、配网与启动日志。\nSSH 连接后仅部署临时代理，不会自动启动视频或执行动作。首次主机信任请在系统 SSH 终端核对指纹。'); note.setWordWrap(True); b.addWidget(note); b.addStretch()
 
+    def make_network(self):
+        b = self.page()
+        b.addWidget(QLabel('先在这里准备网络，连接小车后再下发。密码只保存在本机配置文件和板端受限文件中。'))
+        form = QFormLayout()
+        self.network_name = QLineEdit(); self.network_name.setPlaceholderText('例如：实验室网络')
+        self.network_ssid = QLineEdit(); self.network_ssid.setPlaceholderText('区分大小写')
+        self.network_password = QLineEdit(); self.network_password.setEchoMode(QLineEdit.Password)
+        self.network_password.setPlaceholderText('WPA2-Personal 密码，8–63 个字符')
+        form.addRow('配置名称', self.network_name); form.addRow('网络名称 SSID', self.network_ssid); form.addRow('网络密码', self.network_password)
+        group = QGroupBox('手动添加 Wi‑Fi'); group.setLayout(form); b.addWidget(group)
+        row = QHBoxLayout()
+        row.addWidget(self.button('保存网络', self.save_network, True)); row.addWidget(self.button('删除选中', self.delete_network)); row.addWidget(self.button('生成配置文件', self.export_network)); row.addWidget(self.button('下发到小车', self.deploy_network))
+        b.addLayout(row)
+        self.networks = QListWidget(); self.networks.setMinimumHeight(150); b.addWidget(self.networks)
+        self.networks.currentRowChanged.connect(self.select_network)
+        self.network_status = QLabel('尚未添加网络 · 也可直接导入已有 wpa_supplicant.conf'); self.network_status.setWordWrap(True); b.addWidget(self.network_status)
+        row = QHBoxLayout(); row.addWidget(self.button('导入 wpa_supplicant.conf', self.import_network)); row.addWidget(self.button('打开配置目录', self.open_network_folder)); row.addStretch(); b.addLayout(row)
+        b.addStretch()
+        self.network_store = WORK / 'networks.json'
+        self.network_items = []
+        self.load_networks()
+
+    def load_networks(self):
+        try:
+            data = json.loads(self.network_store.read_text(encoding='utf-8'))
+            self.network_items = [item for item in data if isinstance(item, dict) and item.get('ssid')]
+        except (OSError, ValueError):
+            self.network_items = []
+        self.networks.clear()
+        for item in self.network_items:
+            self.networks.addItem('%s  ·  %s' % (item.get('name') or '未命名网络', item['ssid']))
+
+    def save_network(self):
+        name, ssid, password = self.network_name.text().strip(), self.network_ssid.text(), self.network_password.text()
+        if not name: name = ssid.strip() or '未命名网络'
+        if not 1 <= len(ssid.encode('utf-8')) <= 32: self.fail('SSID 需要为 1–32 个 UTF-8 字节'); return
+        if not 8 <= len(password) <= 63: self.fail('当前仅支持 8–63 个字符的 WPA2-Personal 密码'); return
+        item = {'name': name, 'ssid': ssid, 'password': password, 'enabled': True}
+        row = self.networks.currentRow()
+        if 0 <= row < len(self.network_items): self.network_items[row] = item
+        else: self.network_items.append(item)
+        WORK.mkdir(parents=True, exist_ok=True); self.network_store.write_text(json.dumps(self.network_items, ensure_ascii=False, indent=2), encoding='utf-8')
+        self.load_networks(); self.networks.setCurrentRow(min(row if row >= 0 else len(self.network_items)-1, len(self.network_items)-1)); self.network_status.setText('已保存到 %s · 密码不会写入日志' % self.network_store)
+
+    def select_network(self, row):
+        if 0 <= row < len(self.network_items):
+            item = self.network_items[row]; self.network_name.setText(item.get('name','')); self.network_ssid.setText(item.get('ssid','')); self.network_password.setText(item.get('password',''))
+
+    def delete_network(self):
+        row = self.networks.currentRow()
+        if not 0 <= row < len(self.network_items): return
+        self.network_items.pop(row); WORK.mkdir(parents=True, exist_ok=True); self.network_store.write_text(json.dumps(self.network_items, ensure_ascii=False, indent=2), encoding='utf-8'); self.load_networks(); self.network_status.setText('已删除选中配置')
+
+    def network_wpa_text(self):
+        row = self.networks.currentRow()
+        item = self.network_items[row] if 0 <= row < len(self.network_items) else {'ssid': self.network_ssid.text(), 'password': self.network_password.text()}
+        ssid, password = item.get('ssid',''), item.get('password','')
+        if not 1 <= len(ssid.encode('utf-8')) <= 32 or not 8 <= len(password) <= 63: raise ValueError('请先选择或保存有效的 Wi‑Fi 配置')
+        def quote(value): return '"' + value.replace('\\','\\\\').replace('"','\\"').replace('\n','\\n') + '"'
+        return 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n    ssid=%s\n    psk=%s\n    key_mgmt=WPA-PSK\n}\n' % (quote(ssid), quote(password))
+
+    def export_network(self):
+        try: text = self.network_wpa_text()
+        except ValueError as e: self.fail(str(e)); return
+        file, _ = QFileDialog.getSaveFileName(self, '保存 Wi‑Fi 配置', str(WORK / 'wpa_supplicant.conf'), '配置文件 (*.conf)')
+        if file: Path(file).write_text(text, encoding='utf-8'); self.network_status.setText('已生成配置文件 · 可在串口或 SSH 连接后下发')
+
+    def import_network(self):
+        file, _ = QFileDialog.getOpenFileName(self, '选择 wpa_supplicant.conf', '', '配置文件 (*.conf);;全部文件 (*)')
+        if not file: return
+        text = Path(file).read_text(encoding='utf-8', errors='replace'); ssid = re.search(r'^\s*ssid="(.*)"\s*$', text, re.M); psk = re.search(r'^\s*psk="(.*)"\s*$', text, re.M)
+        if not ssid or not psk: self.fail('未找到 WPA2-Personal 的 ssid 和 psk'); return
+        self.network_name.setText('导入的网络'); self.network_ssid.setText(ssid.group(1)); self.network_password.setText(psk.group(1)); self.network_status.setText('已读取配置，请点击保存网络')
+
+    def open_network_folder(self):
+        WORK.mkdir(parents=True, exist_ok=True); QProcess.startDetached('explorer.exe', [str(WORK)])
+
+    def deploy_network(self):
+        try: text = self.network_wpa_text()
+        except ValueError as e: self.fail(str(e)); return
+        if not self.ready: self.network_status.setText('未连接小车 · 已完成本地校验，请连接 SSH 后再次下发'); return
+        encoded = base64.b64encode(text.encode()).decode()
+        remote = "umask 077; mkdir -p /etc/aka-studio; printf '%%s' %s | base64 -d > /etc/aka-studio/wpa_supplicant.conf; chmod 600 /etc/aka-studio/wpa_supplicant.conf"
+        process = QProcess(self); process.setProcessChannelMode(QProcess.MergedChannels); process.finished.connect(lambda code, status: self.network_status.setText('已下发到板端 /etc/aka-studio/wpa_supplicant.conf' if code == 0 else '下发失败，请查看终端输出')); process.readyReadStandardOutput.connect(lambda: self.console.insertPlainText(bytes(process.readAllStandardOutput()).decode(errors='replace'))); process.start('ssh', self.ssh_args() + [remote % shlex.quote(encoded)])
+
     def make_control(self):
         b=self.page(); b.addWidget(QLabel('按住 W/S 前进或后退，A/D 转向，可组合联动。松开停车，保持启用。'))
         self.enable = QCheckBox('启用底盘控制（取消勾选后停用）'); self.enable.toggled.connect(self.enable_drive); b.addWidget(self.enable)
@@ -240,8 +325,9 @@ class Window(QMainWindow):
         hint=QLabel('左下角选择下一次启动的系统，再手动断电、上电。保持 COM11 连接。\nStarryOS 使用已核验镜像及临时启动参数；不保存 U-Boot 环境。SSH Shell 为文本命令通道。');hint.setWordWrap(True);b.addWidget(hint)
 
     def select_page(self,n):
-        if hasattr(self,'drive_timer') and self.pages.currentIndex() in (0,2) and n not in (0,2):self.stop_drive();self.stop_arm()
-        self.pages.setCurrentIndex(n);self.heading.setText(self.nav.item(n).text())
+        if hasattr(self,'drive_timer') and n != 0:self.stop_drive();self.stop_arm()
+        page_index = {0: 0, 1: 1, 2: 2, 3: 5, 4: 4}[n]
+        self.pages.setCurrentIndex(page_index);self.heading.setText(self.nav.item(n).text())
     def message(self,s): self.log.appendPlainText(time.strftime('%H:%M:%S  ')+s)
     def fail(self,s): self.message(s);QMessageBox.warning(self,'AKA Studio',s)
     def ssh_args(self):
@@ -471,7 +557,7 @@ class Window(QMainWindow):
                 return True
             focus=QApplication.focusWidget()
             allowed=self.arm_keys.isChecked() if key in ARM_MAPPING else self.enable.isChecked()
-            if (self.pages.currentIndex() in (0,2) and allowed and self.isActiveWindow()
+            if (allowed and self.isActiveWindow()
                     and not isinstance(focus,(QLineEdit,QPlainTextEdit,QSpinBox,QComboBox))):
                 if event.type()==QEvent.KeyPress and not event.isAutoRepeat():self.set_held(key,True)
                 return True
@@ -566,7 +652,7 @@ class Window(QMainWindow):
     def open_serial(self):
         try:
             import serial
-            self.close_serial();self.serial=serial.Serial(port=None,baudrate=115200,timeout=0,write_timeout=1);self.serial.dtr=False;self.serial.rts=False;self.serial.port=self.com.currentText();self.serial.open();self.message('串口已打开 '+self.serial.port);self.term_mode.setCurrentIndex(1);self.nav.setCurrentRow(3)
+            self.close_serial();self.serial=serial.Serial(port=None,baudrate=115200,timeout=0,write_timeout=1);self.serial.dtr=False;self.serial.rts=False;self.serial.port=self.com.currentText();self.serial.open();self.message('串口已打开 '+self.serial.port);self.term_mode.setCurrentIndex(1);self.nav.setCurrentRow(4)
         except Exception as e:self.fail(str(e))
     def close_serial(self):
         if self.serial:self.serial.close();self.serial=None

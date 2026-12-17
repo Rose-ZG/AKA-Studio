@@ -1,16 +1,19 @@
 """Native Qt materials and an offline, procedural 3-D robot explorer."""
 import math
 import time
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QPolygonF, QFont
+from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QPolygonF, QFont, QPixmap
 from PySide6.QtWidgets import (QWidget, QPushButton, QHBoxLayout, QVBoxLayout,
                                QLabel, QListWidget, QCheckBox)
 
 THEMES = {
-    '雾银晨光': ('#f4f5f9', '#e9ecf3', '#ffffff', '#1b2436', '#68758c', '#007aff', '#d8e1f0'),
-    '曜石夜航': ('#10141e', '#151c29', '#1c2636', '#edf3ff', '#91a1bb', '#6cbaff', '#33435b'),
-    '鎏金星轨': ('#181611', '#221e16', '#2b251b', '#fff2d2', '#bca77a', '#e8bd68', '#51432b'),
+    '浅雾': ('#f4f5f9', '#e9ecf3', '#ffffff', '#1b2436', '#68758c', '#0068d9', '#d8e1f0'),
+    '深墨': ('#10141e', '#151c29', '#1c2636', '#edf3ff', '#91a1bb', '#6cbaff', '#33435b'),
+    '暖沙': ('#f7f3ec', '#ede6da', '#fffdf9', '#302a23', '#756b5e', '#9a5b2e', '#ddd0bf'),
+    '蓝灰': ('#edf3f7', '#dfe9ef', '#fafdff', '#1e2b35', '#637683', '#147b9c', '#c7d7df'),
+    '金砂': ('#171513', '#211d19', '#2b251e', '#fff3dc', '#bca989', '#d5a64c', '#51422b'),
 }
 
 
@@ -46,7 +49,7 @@ class GlassKey(QPushButton):
     def __init__(self, key, caption, parent=None):
         super().__init__(parent)
         self.key, self.caption = key, caption
-        self.material = '雾银晨光'
+        self.material = '浅雾'
         self.setMinimumSize(85, 65)
         self.setFocusPolicy(Qt.NoFocus)
         self.setToolTip('按住 '+key+' · '+caption+'；松开停止')
@@ -69,14 +72,14 @@ class GlassKey(QPushButton):
 
 
 PARTS = [
-    ('主控 SG2002', 'RISC-V 双核主控运行 StarryOS，接收相机图像，调用 TPU 推理，并向底盘和机械臂发送指令。'),
-    ('底盘控制器', 'ESP32-C3 接收 UART 速度指令；DRV8833 驱动左右电机。绿色滚轮形状按照片做结构示意。'),
-    ('电源与降压', '车载电池与 DC-DC 降压模块分配电源。机械臂前伸时需要更大力矩，软件速度值不等于供电电压或扭矩。'),
-    ('机械臂 ID 0', '底部大关节承担整臂负载。U 抬升，J 下降；前伸后的抬升能力需要单独验收。'),
-    ('机械臂 ID 1', '中间关节调整伸展与抬升姿态。I 抬升，K 下降，可与其他关节联动。'),
-    ('夹爪 ID 2', '末端夹爪张开或夹合网球。O 张开，L 夹合。模型演示不是夹取成功传感器。'),
-    ('舵机转接板', '独立 UART2 通路连接三个总线舵机，提供串口转接和供电连接。'),
-    ('相机与无线', 'USB 摄像头提供视觉输入，无线天线连接工作网络；视频、推理与控制运行在不同工作线程。'),
+    ('主控 SG2002', 'RISC-V 主控运行 StarryOS，接收相机图像、调用 TPU 推理，并向底盘和机械臂发送指令。', 'mainboard.jpg'),
+    ('底盘控制器', 'ESP32-C3 接收 UART 速度指令，驱动四个麦克纳姆轮。模型按实拍轮组和车体比例做结构示意。', 'chassis-driver.jpg'),
+    ('电源与降压', '7.4 V 电池与降压模块分配电源。机械臂前伸时需要更大力矩，软件速度值不等于供电电压或扭矩。', 'power-distribution.jpg'),
+    ('机械臂 ID 0', '底部大关节承担整臂负载。U 抬升，J 下降。拆解层展开后可观察它与车体底座的连接关系。', 'arm.jpg'),
+    ('机械臂 ID 1', '中间关节调整伸展与抬升姿态。I 抬升，K 下降，可与其他关节联动。', 'arm.jpg'),
+    ('夹爪 ID 2', '末端夹爪张开或夹合网球。O 张开，L 夹合。模型演示用于理解结构，不代表夹取成功传感器。', 'arm.jpg'),
+    ('舵机转接板', '独立 UART2 通路连接三个总线舵机，提供串口转接和供电连接。', 'arm.jpg'),
+    ('相机与无线', 'USB 摄像头提供视觉输入，无线天线连接工作网络。视频、推理和控制运行在不同工作线程。', 'camera.jpg'),
 ]
 
 
@@ -86,7 +89,7 @@ class RobotView(QWidget):
         super().__init__();self.setMinimumSize(460, 350)
         self.yaw = -.65;self.pitch = -.30;self.zoom = 1.0
         self.exploded = False;self.animate = True;self.auto_rotate = False
-        self.part = 0;self.material = '曜石夜航';self.hit_faces = [];self.drag_start = None
+        self.part = 0;self.material = '深墨';self.hit_faces = [];self.drag_start = None
         self.last = time.monotonic();self.phase = 0
         self.timer = QTimer(self);self.timer.setInterval(25);self.timer.timeout.connect(self.tick);self.timer.start()
 
@@ -190,12 +193,14 @@ class RobotView(QWidget):
 
 class RobotExplorer(QWidget):
     def __init__(self):
-        super().__init__();row=QHBoxLayout(self);self.view=RobotView();row.addWidget(self.view,1)
+        super().__init__();self.asset_dir=Path(__file__).parent/'assets'/'robot';row=QHBoxLayout(self);self.view=RobotView();row.addWidget(self.view,1)
         panel=QVBoxLayout();panel.setSpacing(16);row.addLayout(panel)
         title=QLabel('认识你的机器人');title.setStyleSheet('font-size:20px;font-weight:650;');panel.addWidget(title)
-        self.modules=QListWidget();self.modules.setFixedWidth(230);self.modules.addItems([name for name,_ in PARTS]);panel.addWidget(self.modules,1)
+        self.modules=QListWidget();self.modules.setFixedWidth(230);self.modules.addItems([part[0] for part in PARTS]);panel.addWidget(self.modules,1)
+        self.detail_title=QLabel('部件详情');self.detail_title.setStyleSheet('font-size:16px;font-weight:650;');panel.addWidget(self.detail_title)
         self.description=QLabel();self.description.setWordWrap(True);self.description.setMaximumWidth(230);self.description.setMinimumHeight(100);panel.addWidget(self.description)
-        for caption,attribute in [('关节演示动画','animate'),('自动环绕','auto_rotate'),('分层展开','exploded')]:
+        self.reference=QLabel('暂无实拍参考');self.reference.setWordWrap(True);self.reference.setMaximumWidth(230);self.reference.setMinimumHeight(130);panel.addWidget(self.reference)
+        for caption,attribute in [('关节演示动画','animate'),('自动环绕','auto_rotate'),('展开结构层','exploded')]:
             check=QCheckBox(caption);check.setChecked(getattr(self.view,attribute))
             check.toggled.connect(lambda value,attr=attribute:setattr(self.view,attr,value));panel.addWidget(check)
         reset=QPushButton('恢复视角');reset.clicked.connect(self.reset);panel.addWidget(reset)
@@ -203,6 +208,6 @@ class RobotExplorer(QWidget):
 
     def choose(self,index):
         if index<0:return
-        self.view.part=index;self.description.setText(PARTS[index][1]);self.view.update()
+        self.view.part=index;self.detail_title.setText(PARTS[index][0]);self.description.setText(PARTS[index][1]);self.reference.setText('实拍参考：'+PARTS[index][2]);self.reference.setPixmap(QPixmap(str(self.asset_dir / PARTS[index][2])).scaled(230,130,Qt.KeepAspectRatio,Qt.SmoothTransformation));self.view.update()
 
     def reset(self):self.view.yaw=-.65;self.view.pitch=-.30;self.view.zoom=1;self.view.update()
