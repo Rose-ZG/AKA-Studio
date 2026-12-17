@@ -21,12 +21,63 @@ class KeyboardMix(unittest.TestCase):
 
 
 class KeyboardUI(unittest.TestCase):
+    def test_manual_input_waits_for_matching_server_ready_epoch(self):
+        from app import QApplication,Window,Qt
+        from PySide6.QtTest import QTest
+        application=QApplication.instance() or QApplication([])
+        window=Window();window.ready=True;window.send=lambda **data:True
+        window.show();window.activateWindow();window.enable.setChecked(True)
+        window.preview_enable.setFocus();application.processEvents()
+        try:
+            self.assertFalse(window.manual_ready)
+            QTest.keyClick(window.preview_enable,Qt.Key_W)
+            self.assertIsNone(window.vector)
+            class Pipe:
+                def readAllStandardOutput(self):return (json.dumps(dict(type='manual_ready',epoch=window.manual_epoch,active=True))+'\n').encode()
+            window.proc=Pipe();window.read_agent()
+            self.assertTrue(window.manual_ready)
+            QTest.keyPress(window.preview_enable,Qt.Key_W)
+            self.assertEqual(window.vector,(25,25))
+            QTest.keyRelease(window.preview_enable,Qt.Key_W)
+        finally:window.proc=None;window.ready=False;window.close()
+
+    def test_video_parser_and_control_writes_use_separate_processes(self):
+        from app import QApplication,Window
+        from types import SimpleNamespace
+        application=QApplication.instance() or QApplication([])
+        window=Window();frames=[];window.display_frame=frames.append
+        class Pipe:
+            def __init__(self,data=b''):self.data=data;self.writes=[]
+            def readAllStandardOutput(self):data=self.data;self.data=b'';return data
+            def write(self,data):self.writes.append(data)
+        jpeg=b'\xff\xd8sample\xff\xd9'
+        video=Pipe(json.dumps(dict(type='hello',text='video')).encode()+b'\n'+
+                   json.dumps(dict(type='frame',length=len(jpeg))).encode()+b'\n'+jpeg)
+        control=Pipe();window.proc=control;window.video_proc=video
+        window.video_state=SimpleNamespace(pending=bytearray(),binary_frame=None)
+        window.video_request=dict(cmd='video',root='/example')
+        try:
+            window.read_agent(video,True)
+            self.assertFalse(window.ready,'Video hello cannot mark the control channel connected')
+            self.assertEqual(len(frames),1)
+            window.ready=True;window.send(cmd='control',left=0,right=0)
+            self.assertEqual(json.loads(control.writes[-1])['cmd'],'control')
+            self.assertEqual(len(video.writes),1)
+            self.assertEqual(json.loads(video.writes[0])['cmd'],'video')
+        finally:
+            window.proc=window.video_proc=None;window.ready=False;window.close()
+
     def test_video_page_drive_and_three_arm_keys_without_dialog(self):
         from app import QApplication, Window, Qt, QMessageBox
         from PySide6.QtTest import QTest
         from unittest.mock import patch
         app=QApplication.instance() or QApplication([])
-        w=Window();calls=[];w.send=lambda **data:calls.append(data) or True
+        w=Window();calls=[]
+        def fake_send(**data):
+            calls.append(data)
+            if data.get('cmd')=='manual_priority':w.manual_ready=True
+            return True
+        w.send=fake_send
         w.ready=True;w.show();w.activateWindow();w.nav.setCurrentRow(0)
         w.preview_enable.setFocus();app.processEvents()
         try:
@@ -36,10 +87,21 @@ class KeyboardUI(unittest.TestCase):
                 QTest.keyPress(w.preview_enable,Qt.Key_D)
                 self.assertEqual(w.vector,(25,8))
                 w.arm_keys.setChecked(True)
+                QTest.keyPress(w.preview_enable,Qt.Key_W);QTest.keyPress(w.preview_enable,Qt.Key_D)
                 for key in (Qt.Key_I,Qt.Key_K,Qt.Key_O,Qt.Key_L,Qt.Key_U,Qt.Key_J):
                     QTest.keyClick(w.preview_enable,key)
-                steps=[(x['id'],x['delta']) for x in calls if x.get('cmd')=='arm_jog']
-                self.assertEqual(steps,[(0,40),(0,-40),(1,40),(1,-40),(2,40),(2,-40)])
+                motions=[x['joints'] for x in calls if x.get('cmd')=='control' and any(x['joints'])]
+                self.assertEqual(motions,[[0,1,0],[0,-1,0],[0,0,1],[0,0,-1],[-1,0,0],[1,0,0]])
+                # Three held joints must coexist with the current chassis vector.
+                w.arm_step.setValue(550)
+                for key in (Qt.Key_U,Qt.Key_I,Qt.Key_O):QTest.keyPress(w.preview_enable,key)
+                self.assertEqual(calls[-1]['joints'],[-1,1,1])
+                self.assertEqual((calls[-1]['left'],calls[-1]['right']),(25,8))
+                self.assertEqual(calls[-1]['speed'],550)
+                QTest.keyRelease(w.preview_enable,Qt.Key_I)
+                self.assertEqual(calls[-1]['joints'],[-1,0,1])
+                for key in (Qt.Key_U,Qt.Key_O):QTest.keyRelease(w.preview_enable,key)
+                self.assertEqual(calls[-1]['joints'],[0,0,0])
                 self.assertEqual(w.vector,(25,8))
                 QTest.keyRelease(w.preview_enable,Qt.Key_D);QTest.keyRelease(w.preview_enable,Qt.Key_W)
                 self.assertIsNone(w.vector);self.assertTrue(w.enable.isChecked())
@@ -90,7 +152,11 @@ class KeyboardUI(unittest.TestCase):
         from PySide6.QtTest import QTest
         app=QApplication.instance() or QApplication([])
         w=Window();calls=[]
-        w.send=lambda **data:calls.append(data) or True
+        def fake_send(**data):
+            calls.append(data)
+            if data.get('cmd')=='manual_priority':w.manual_ready=True
+            return True
+        w.send=fake_send
         w.ready=True;w.show();w.activateWindow();w.nav.setCurrentRow(2)
         w.enable.setFocus();app.processEvents();w.enable.setChecked(True)
         try:
@@ -107,7 +173,7 @@ class KeyboardUI(unittest.TestCase):
             self.assertEqual(w.vector,(-25,-25))
             w.enable.setChecked(False)
             self.assertIsNone(w.vector)
-            self.assertEqual(calls[-1],{'cmd':'disable'})
+            self.assertTrue(any(x.get('cmd')=='disable' for x in calls))
             w.enable.setChecked(True)
             QTest.keyPress(w.enable,Qt.Key_W)
             w.nav.setCurrentRow(3)

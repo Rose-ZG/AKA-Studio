@@ -8,7 +8,7 @@
 - ESP32-C3 底盘；当前协议为 `AA 55 CMD LEN PAYLOAD XOR`。单轮设置 `0x10`、初始化 `0x01`、配置 `0x02`、停止 `0x11`。
 - 单总线舵机 ID 0/1/2，UART2；协议位置读取 `#000PRAD!`，目标 `#000P1500T1000!`。
 - 主控调试串口 115200 8N1，DTR/RTS 关闭；板上控制台为 UART0。调试 COM 号由 Windows 枚举，不保证总是 COM11。
-- 电脑与小车连接同一个可互通的 2.4 GHz 热点；本项目 StarryOS 启动恢复脚本当前查找名为 `ROSE` 的已有网络。
+- 电脑与小车连接同一个可互通的 2.4 GHz WPA2-Personal 网络。`starry_wifi.py --ssid "自己的网络名"` 选择已保存条目；可用 `--config` 指定保存路径，`--check` 只检查配置。
 
 | 路径 | 厂商 Linux | StarryOS |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 | 舵机 | `/dev/ttyS2` | `/dev/ttyS2` |
 | 引脚配置 | `devmem` | `/dev/pinmux` |
 
-底盘 A19/A18 的 FMUX 偏移 `0x64/0x68`、功能 6；舵机 A28/A29 为 `0x70/0x74`、功能 2。这里是实测接线，不保证适用于其他载板。代理会在首次底盘驱动和机械臂键盘单步前配置相应引脚。
+底盘 A19/A18 的 FMUX 偏移 `0x64/0x68`、功能 6；舵机 A28/A29 为 `0x70/0x74`、功能 2。这里是实测接线，不保证适用于其他载板。代理会在首次底盘驱动和机械臂长按控制前配置相应引脚。
 
 ## 2. Windows SSH 准备
 
@@ -109,11 +109,11 @@ ls -l /dev/cvi-usb-camera0 /dev/pinmux
 
 1. 确认真实提示符与根分区只读。
 2. 通过串口分块传送 `starry_wifi.py` 到新建的 `/tmp` 子目录。
-3. 从 `/etc/wpa_supplicant.conf` 读取已有 `ROSE` WPA2 配置，在板端派生 PMK，不输出口令。
+3. 从 `/etc/wpa_supplicant.conf` 读取已保存的 WPA2-PSK 配置，在板端派生 PMK，不输出口令。自动启动时，脚本顶部 `NETWORK_SSID` 可设置默认名称；留空则要求恰有一个启用的候选网络，多候选时停止并提示配置。
 4. 等待 DHCP，使用已有 `/etc/ssh/ssh_host_ed25519_key` 和 `/root/.ssh/authorized_keys` 启动临时 SSH 2222。
 5. SSH 配置只允许选择启动时所检测到的 Windows IPv4 地址。电脑换热点或路由后需重新配置。
 
-镜像不含 Python、OpenSSH、主机密钥或已保存热点时，这一流程无法自动完成。请先依照上游手册配置，或者手工启动 SSH，再在软件中直接连接。更换热点名时需修改 `starry_wifi.py` 的匹配条件；当前没有通用配网向导。
+镜像不含 Python、OpenSSH、主机密钥或已保存热点时，这一流程无法自动完成。请先依照上游手册配置，或者手工启动 SSH，再在软件中直接连接。首次保存网络仍在厂商 Linux 完成。手工运行脚本可使用 `--ssid`；桌面自动启动前可修改脚本的 `NETWORK_SSID`/`CONFIG_PATH` 并重新打包，已有 EXE 不会自动获得源码修改。
 
 ## 5. 验收清单
 

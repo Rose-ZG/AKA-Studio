@@ -1,5 +1,6 @@
 """Board-side newline JSON agent. No motion or camera starts on connection."""
 import base64
+import errno
 import functools
 import json
 import os
@@ -22,6 +23,220 @@ motor = None
 armed = False
 enabled = False
 arm_lock = threading.Lock()
+manual_priority = threading.Event()
+inference_busy = threading.Event()
+inference_gate = threading.Lock()
+manual_ready = threading.Event()
+manual_ready.set()
+manual_epoch = 0
+
+# 与 akars/src/arm.rs 共用的 2 号夹爪实机标定脉宽。
+GRIPPER_OPEN_PULSE = 1315
+GRIPPER_CLOSE_PULSE = 870
+
+
+def begin_inference():
+    with inference_gate:
+        if manual_priority.is_set():return False
+        inference_busy.set();return True
+
+
+def configure_manual_priority(active, epoch):
+    global manual_epoch
+    with inference_gate:
+        manual_epoch = epoch
+        if active:manual_priority.set();manual_ready.clear()
+        else:manual_priority.clear();manual_ready.set()
+    def confirm():
+        while active and inference_busy.is_set():time.sleep(.02)
+        if manual_epoch == epoch:
+            manual_ready.set()
+            emit(type='manual_ready', epoch=epoch, active=active)
+    threading.Thread(target=confirm, daemon=True).start()
+
+
+
+class LiveControl:
+    """One latest intent, independent UART workers, no replay queue."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.intent = dict(left=0, right=0, joints=[0, 0, 0], speed=120, seq=0)
+        self.updated = 0.0
+        self.closed = threading.Event()
+        self.last_drive = (0, 0)
+        self.last_keepalive = 0.0
+        self.drive_faulted = False
+        self.arm_faulted = False
+
+    def update(self, req):
+        left, right = int(req.get('left', 0)), int(req.get('right', 0))
+        joints = req.get('joints', [0, 0, 0])
+        speed = int(req.get('speed', 120))
+        if not all(-60 <= x <= 60 for x in (left, right)):
+            raise ValueError('Drive limit is 60 percent')
+        if len(joints) != 3 or any(x not in (-1, 0, 1) for x in joints):
+            raise ValueError('Invalid joint directions')
+        if not 1 <= speed <= 550:
+            raise ValueError('Arm speed must be 1..550 pulse units/s')
+        with self.lock:
+            if left == right == 0:self.drive_faulted = False
+            elif self.drive_faulted:left = right = 0
+            if not any(joints):self.arm_faulted = False
+            elif self.arm_faulted:joints = [0, 0, 0]
+            self.intent = dict(left=left, right=right, joints=list(joints),
+                               speed=speed, seq=int(req.get('seq', 0)))
+            self.updated = time.monotonic()
+
+    def snapshot(self):
+        with self.lock:
+            result = dict(self.intent, joints=list(self.intent['joints']))
+            if self.closed.is_set() or not manual_ready.is_set() or time.monotonic()-self.updated > .3:
+                result.update(left=0, right=0, joints=[0, 0, 0])
+            return result
+
+    def start(self):
+        self.threads = [threading.Thread(target=fn, daemon=True) for fn in (self.drive_loop, self.arm_supervisor)]
+        for thread in self.threads:thread.start()
+
+    def close(self):
+        self.closed.set()
+        for thread in getattr(self, 'threads', []):thread.join(1.5)
+
+    def drive_once(self):
+        global motor, armed, drive_at
+        req = self.snapshot()
+        target = (req['left'], req['right']) if enabled else (0, 0)
+        if target == self.last_drive:
+            if target != (0, 0):
+                now = time.monotonic()
+                if now-self.last_keepalive >= .2:
+                    with uart_lock:
+                        latest = self.snapshot()
+                        if not enabled or (latest['left'], latest['right']) != target:return
+                        status = motor_cmd(0x32)
+                        if status[0] not in (2, 3):
+                            raise RuntimeError('底盘已退出运行状态，请松开按键后重试')
+                    self.last_keepalive = time.monotonic()
+                drive_at = time.monotonic()
+            return
+        with uart_lock:
+            if target == (0, 0):
+                if motor is not None:motor_cmd(17, bytes([2]))
+                drive_at = 0
+            else:
+                if motor is None:
+                    configure_pinmux((0x64, 0x68), 6)
+                    motor = uart('/dev/ttyS1')
+                if not armed:
+                    motor_cmd(1); motor_cmd(2, bytes.fromhex('12484e20'))
+                    armed = True
+                for i in (0, 1):
+                    latest = self.snapshot()
+                    if not enabled or (latest['left'], latest['right']) != target:
+                        motor_cmd(17, bytes([2])); self.last_drive = (0, 0)
+                        return
+                    motor_cmd(16, struct.pack('>Bh', i, target[i]))
+                drive_at = time.monotonic()
+                self.last_keepalive = drive_at
+            self.last_drive = target
+        emit(type='control_ack', seq=req['seq'], text='控制器已确认', left=target[0], right=target[1])
+
+    def drive_loop(self):
+        while not self.closed.is_set():
+            try:self.drive_once()
+            except Exception as error:
+                self.last_drive = (0, 0)
+                with uart_lock:
+                    try:stop()
+                    except Exception:pass
+                emit(type='error', text='底盘控制：'+str(error))
+                with self.lock:
+                    self.drive_faulted = True
+                    self.intent.update(left=0, right=0)
+            self.closed.wait(.025)
+
+    @staticmethod
+    def position(fd, joint):
+        termios.tcflush(fd, termios.TCIFLUSH)
+        os.write(fd, ('#%03dPRAD!' % joint).encode())
+        data = bytearray(); deadline = time.monotonic()+.15
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], .01)[0]:
+                data.extend(os.read(fd, 256))
+                match = re.search(('#%03dP([0-9]+)!' % joint).encode(), data)
+                if match and 500 <= int(match[1]) <= 2500:return int(match[1])
+        raise RuntimeError('ID %d 位置回读失败，已停止该次长按' % joint)
+
+    def arm_loop(self):
+        fd = None; targets = {}; previous = [0, 0, 0]
+        checkpoints = {}; feedback_at = 0; blocked = set()
+        last_tick = time.monotonic()
+        try:
+            while not self.closed.is_set():
+                req = self.snapshot(); directions = req['joints']; now = time.monotonic()
+                if not any(directions):blocked.clear()
+                if fd is None and any(directions):
+                    if not arm_lock.acquire(blocking=False):
+                        self.closed.wait(.03);continue
+                    try:
+                        configure_pinmux((0x70, 0x74), 2);fd = uart('/dev/ttyS2')
+                    except Exception:
+                        arm_lock.release();raise
+                if fd is not None:
+                    dt = min(.08, max(0, now-last_tick))
+                    for i, direction in enumerate(directions):
+                        if not direction and previous[i]:
+                            actual = self.position(fd, i)
+                            os.write(fd, ('#%03dP%04dT80!' % (i, actual)).encode())
+                            targets.pop(i, None);checkpoints.pop(i, None)
+                        if not direction or i in blocked:continue
+                        if i not in targets:
+                            actual = self.position(fd, i)
+                            targets[i] = float(actual);checkpoints[i] = (now, actual)
+                        if now-feedback_at >= .2:
+                            actual = self.position(fd, i)
+                            baseline_at, baseline = checkpoints[i]
+                            if now-baseline_at >= .7:
+                                if abs(actual-baseline) < 3 and abs(targets[i]-actual) > 20:
+                                    blocked.add(i)
+                                    os.write(fd, ('#%03dP%04dT80!' % (i, actual)).encode())
+                                    emit(type='error', text='ID %d 目标变化但位置无进展；停止长按，请检查负载与供电' % i)
+                                    continue
+                                checkpoints[i] = (now, actual)
+                            emit(type='joint_position', id=i, pulse=actual)
+                        # Recheck after serial reads: a released key must not send an old move.
+                        if self.snapshot()['joints'][i] != direction:continue
+                        low, high = (GRIPPER_CLOSE_PULSE, GRIPPER_OPEN_PULSE) if i == 2 else (500, 2500)
+                        targets[i] = max(low, min(high, targets[i]+direction*req['speed']*dt))
+                        os.write(fd, ('#%03dP%04dT100!' % (i, round(targets[i]))).encode())
+                    if now-feedback_at >= .2:feedback_at = now
+                    previous = list(directions)
+                    if not any(directions):
+                        os.close(fd);fd = None;arm_lock.release();targets.clear()
+                last_tick = now
+                self.closed.wait(.05)
+        except Exception as error:
+            with self.lock:
+                self.arm_faulted = True
+                self.intent['joints'] = [0, 0, 0]
+            emit(type='error', text='机械臂控制：'+str(error))
+        finally:
+            if fd is not None:
+                for i in range(3):
+                    if previous[i]:
+                        try:
+                            actual = self.position(fd, i)
+                            os.write(fd, ('#%03dP%04dT80!' % (i, actual)).encode())
+                        except Exception:pass
+                os.close(fd);arm_lock.release()
+
+    def arm_supervisor(self):
+        while not self.closed.is_set():
+            self.arm_loop()
+            while not self.closed.is_set():
+                with self.lock:failed = self.arm_faulted
+                if not failed:break
+                self.closed.wait(.03)
 
 
 def arm_jog(servo_id, delta):
@@ -97,6 +312,10 @@ def motor_cmd(c, payload=b''):
                 break
     if len(data) < 5 or data[:2] != b'\xaa\x55' or len(data) != data[3] + 5 or functools.reduce(int.__xor__, data[2:], 0):
         raise RuntimeError('Motor reply timeout or invalid checksum')
+    if c in (0x21, 0x32):
+        if data[2] != 0x91 or len(data[4:-1]) != 7:
+            raise RuntimeError('Motor returned an invalid status frame')
+        return bytes(data[4:-1])
     if data[2] != 128 or data[4:-1] != bytes([c]):
         raise RuntimeError('Motor rejected command: ' + data.hex())
 
@@ -189,74 +408,107 @@ def infer_frames(root, env, incoming, outgoing, halt, processes, inference_hz):
     worker = sys.argv[1] if len(sys.argv) > 1 else '/tmp/aka-infer-worker'
     process = None
     try:
-        if os.path.isfile(worker):
-            process = subprocess.Popen([worker, root + '/model/yolov8n_tennis_v2.cvimodel'],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                env=env)
-            processes['infer'] = process
-            while not halt.is_set():
-                line = process.stdout.readline()
-                if not line:
-                    raise RuntimeError('Inference worker exited during startup')
-                if line.startswith(b'AKADETECT_READY'):
-                    break
         with tempfile.TemporaryDirectory(prefix='aka-detect-') as temp:
             while not halt.is_set():
+                if manual_priority.is_set():
+                    halt.wait(.05);continue
+                try:frame_id, captured_at, jpeg = incoming.get(timeout=.2)
+                except queue.Empty:continue
+                if not begin_inference():continue
                 try:
-                    frame_id, captured_at, jpeg = incoming.get(timeout=.2)
-                except queue.Empty:
-                    continue
-                inference_started = time.monotonic()
-                if process:
-                    process.stdin.write(struct.pack('<QI', frame_id, len(jpeg)) + jpeg)
-                    process.stdin.flush()
-                    while not halt.is_set():
-                        line = process.stdout.readline()
-                        if not line:
-                            raise RuntimeError('Inference worker exited')
-                        if line.startswith(b'AKADETECT '):
-                            result = json.loads(line[len(b'AKADETECT '):])
-                            if result['frame_id'] != frame_id:
-                                raise RuntimeError('Inference frame identity mismatch')
-                            break
-                else:
-                    inp, out = temp + '/in.jpg', temp + '/out.jpg'
-                    with open(inp, 'wb') as f:
-                        f.write(jpeg)
-                    before = time.monotonic()
-                    run = subprocess.run([root + '/akars', 'detect',
-                        root + '/model/yolov8n_tennis_v2.cvimodel', inp, '--out', out,
-                        '--conf', '0.8'], env=env, stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT, timeout=20)
-                    if run.returncode:
-                        raise RuntimeError(run.stdout.decode(errors='replace')[-1000:])
-                    boxes = []
-                    for score, cx, cy, w, h in re.findall(
-                        r'score=([0-9.]+) box=\(cx=([0-9.]+), cy=([0-9.]+), w=([0-9.]+), h=([0-9.]+)\)',
-                        run.stdout.decode(errors='replace')):
-                        boxes.append(dict(score=float(score), cx=float(cx), cy=float(cy),
-                                          w=float(w), h=float(h), **{'class': 0}))
-                    result = dict(frame_id=frame_id, boxes=boxes,
-                                  ms=round((time.monotonic()-before)*1000))
-                if not halt.is_set():
-                    result['captured_at'] = captured_at
-                    put_latest(outgoing, result)
-                    halt.wait(max(0, 1.0/inference_hz-(time.monotonic()-inference_started)))
+                    if process is None and os.path.isfile(worker):
+                        process = subprocess.Popen([worker, root + '/model/yolov8n_tennis_v2.cvimodel'],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            env=env)
+                        processes['infer'] = process
+                        while not halt.is_set():
+                            line = process.stdout.readline()
+                            if not line:
+                                raise RuntimeError('Inference worker exited during startup')
+                            if line.startswith(b'AKADETECT_READY'):
+                                break
+                    inference_started = time.monotonic()
+                    if process:
+                        process.stdin.write(struct.pack('<QI', frame_id, len(jpeg)) + jpeg)
+                        process.stdin.flush()
+                        while not halt.is_set():
+                            line = process.stdout.readline()
+                            if not line:
+                                raise RuntimeError('Inference worker exited')
+                            if line.startswith(b'AKADETECT '):
+                                result = json.loads(line[len(b'AKADETECT '):])
+                                if result['frame_id'] != frame_id:
+                                    raise RuntimeError('Inference frame identity mismatch')
+                                break
+                    else:
+                        inp, out = temp + '/in.jpg', temp + '/out.jpg'
+                        with open(inp, 'wb') as f:
+                            f.write(jpeg)
+                        before = time.monotonic()
+                        run = subprocess.run([root + '/akars', 'detect',
+                            root + '/model/yolov8n_tennis_v2.cvimodel', inp, '--out', out,
+                            '--conf', '0.8'], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=20)
+                        if run.returncode:
+                            raise RuntimeError(run.stdout.decode(errors='replace')[-1000:])
+                        boxes = []
+                        for score, cx, cy, w, h in re.findall(
+                            r'score=([0-9.]+) box=\(cx=([0-9.]+), cy=([0-9.]+), w=([0-9.]+), h=([0-9.]+)\)',
+                            run.stdout.decode(errors='replace')):
+                            boxes.append(dict(score=float(score), cx=float(cx), cy=float(cy),
+                                              w=float(w), h=float(h), **{'class': 0}))
+                        result = dict(frame_id=frame_id, boxes=boxes,
+                                      ms=round((time.monotonic()-before)*1000))
+                    if not halt.is_set():
+                        result['captured_at'] = captured_at
+                        put_latest(outgoing, result)
+
+                finally:inference_busy.clear()
+                halt.wait(max(0, 1.0/inference_hz-(time.monotonic()-inference_started)))
     except Exception as error:
-        if not halt.is_set():
-            emit(type='error', text='Inference: ' + str(error))
+        if not halt.is_set():emit(type='error', text='Inference: '+str(error))
     finally:
+        inference_busy.clear()
         if process and process.poll() is None:
-            process.kill(); process.wait()
+            try:
+                process.stdin.close()
+                process.wait(timeout=2)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                process.kill();process.wait()
 
 
-def video(root, detect, fps=15, binary=False, inference_hz=1):
+def write_video_packet(sink, packet):
+    pending = memoryview(packet)
+    while pending and not stream_stop.is_set():
+        try:
+            written = sink.write(pending[:4096])
+        except BlockingIOError:
+            written = None
+        if written == 0:raise RuntimeError('Video pipe closed')
+        if written:
+            pending = pending[written:]
+        stream_stop.wait(.002 if written else .005)
+
+
+def video(root, detect, fps=15, binary=False, inference_hz=1, fifo=None):
     processes = {}
     halt = threading.Event()
     incoming, outgoing = queue.Queue(1), queue.Queue(1)
     infer_thread = None
     frames = None
+    sink = None
     try:
+        if fifo:
+            deadline = time.monotonic()+5
+            while not stream_stop.is_set():
+                try:
+                    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    sink = os.fdopen(fd, 'wb', buffering=0)
+                    break
+                except OSError as error:
+                    if error.errno != errno.ENXIO or time.monotonic() >= deadline:raise
+                    stream_stop.wait(.05)
+            if sink is None:return
         if not os.path.isfile(root + '/akars'):
             raise RuntimeError('Application directory does not contain akars')
         env = dict(os.environ, LD_LIBRARY_PATH=root + '/lib')
@@ -274,6 +526,7 @@ def video(root, detect, fps=15, binary=False, inference_hz=1):
                 break
             now = time.monotonic()
             if now-last < 1.0/fps:
+                stream_stop.wait(min(.02, 1.0/fps-(now-last)))
                 continue
             if not (jpeg.startswith(b'\xff\xd8') and jpeg.endswith(b'\xff\xd9')):
                 continue
@@ -285,27 +538,38 @@ def video(root, detect, fps=15, binary=False, inference_hz=1):
                 except queue.Empty:
                     pass
             age = now-detection['captured_at'] if detection else None
-            data = dict(type='frame', frame_id=frame_id,
-                 width=width, height=height, boxes=detection['boxes'] if detection and age<2 else [],
+            paused = manual_priority.is_set()
+            data = dict(type='frame', detect_paused=paused, frame_id=frame_id,
+                 width=width, height=height, boxes=detection['boxes'] if detection and age<2 and not paused else [],
                  detect_age=age, infer_ms=detection['ms'] if detection else None,
                  detect_frame_id=detection['frame_id'] if detection else None,
                  text='实时预览 · 识别异步更新' if detect else '实时预览')
             if binary:
                 data['length'] = len(jpeg)
                 header = (json.dumps(data)+'\n').encode()
-                with write_lock:
-                    sys.stdout.buffer.write(header+jpeg);sys.stdout.buffer.flush()
+                if sink:
+                    write_video_packet(sink, header+jpeg)
+                else:
+                    with write_lock:
+                        sys.stdout.buffer.write(header+jpeg);sys.stdout.buffer.flush()
             else:
                 emit(jpeg=base64.b64encode(jpeg).decode(), **data)
+            stream_stop.wait(.01)
     except Exception as error:
         emit(type='error', text='Video: ' + str(error))
     finally:
         halt.set()
+        if sink:sink.close()
         if frames is not None:
             frames.close()
-        for process in list(processes.values()):
+        for role, process in list(processes.items()):
             if process.poll() is None:
-                process.kill(); process.wait()
+                try:
+                    if role == 'infer':process.stdin.close()
+                    else:process.terminate()
+                    process.wait(timeout=2)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    process.kill();process.wait()
         if infer_thread:
             infer_thread.join(2)
         emit(type='status', text='视频已停止')
@@ -323,17 +587,54 @@ def system_identity():
     return raw
 
 
+def read_arm_positions():
+    if not arm_lock.acquire(blocking=False):
+        emit(type='error', text='机械臂运行中，请松开按键后查询位置');return
+    fd = None
+    try:
+        configure_pinmux((0x70, 0x74), 2);fd = uart('/dev/ttyS2')
+        for i in range(3):
+            value = LiveControl.position(fd, i)
+            emit(type='arm', text='ID %d：位置 %d' % (i, value))
+    except Exception as error:emit(type='error', text=str(error))
+    finally:
+        if fd is not None:os.close(fd)
+        arm_lock.release()
+
+
 def main():
     global motor, armed, drive_at, enabled
     worker = None
-    threading.Thread(target=watchdog, daemon=True).start()
+    video_directory = None
+    video_pipe = None
+    video_only = '--video-only' in sys.argv
+    live = None if video_only else LiveControl()
+    if live:
+        live.start()
+        threading.Thread(target=watchdog, daemon=True).start()
     emit(type='hello', text=system_identity())
     try:
         for line in sys.stdin:
             try:
                 req = json.loads(line)
                 cmd = req['cmd']
-                if cmd == 'video_stop':
+                if video_only and cmd not in ('video', 'video_stop', 'ping'):
+                    raise ValueError('Video channel cannot control actuators')
+                if cmd == 'ping':
+                    emit(type='pong', seq=req.get('seq', 0))
+                    continue
+                elif cmd == 'manual_priority':
+                    configure_manual_priority(bool(req.get('enabled')), int(req.get('epoch', 0)))
+                elif cmd == 'video_channel':
+                    if video_directory is None:
+                        video_directory = tempfile.mkdtemp(prefix='aka-video-', dir='/tmp')
+                        video_pipe = video_directory+'/frames.fifo'
+                        os.mkfifo(video_pipe, 0o600)
+                    emit(type='video_channel', path=video_pipe)
+                elif cmd == 'control':
+                    live.update(req)
+                    continue
+                elif cmd == 'video_stop':
                     stream_stop.set()
                     if worker:
                         worker.join(2)
@@ -341,7 +642,7 @@ def main():
                     if worker and worker.is_alive():
                         raise RuntimeError('Stop existing video first')
                     stream_stop.clear()
-                    worker = threading.Thread(target=video, args=(req['root'], bool(req.get('detect', True)), req.get('fps', 15), req.get('binary', False), req.get('inference_hz', 1)), daemon=True)
+                    worker = threading.Thread(target=video, args=(req['root'], bool(req.get('detect', True)), req.get('fps', 15), req.get('binary', False), req.get('inference_hz', 1), video_pipe), daemon=True)
                     worker.start()
                 elif cmd in ('enable', 'disable', 'drive', 'stop'):
                     with uart_lock:
@@ -376,24 +677,16 @@ def main():
                         raise ValueError('Invalid arm step')
                     threading.Thread(target=arm_jog,args=(i,delta),daemon=True).start()
                 elif cmd == 'arm_read':
-                    if arm_lock.locked():raise RuntimeError('机械臂单步进行中，请稍后查询')
-                    fd = uart('/dev/ttyS2')
-                    try:
-                        for i in range(3):
-                            termios.tcflush(fd, termios.TCIFLUSH)
-                            os.write(fd, ('#%03dPRAD!' % i).encode())
-                            data = bytearray(); end = time.monotonic() + .5
-                            while time.monotonic() < end:
-                                if select.select([fd], [], [], .02)[0]:
-                                    data.extend(os.read(fd, 256))
-                            emit(type='arm', text=data.decode(errors='replace') or 'ID %d 无回包' % i)
-                    finally:
-                        os.close(fd)
+                    threading.Thread(target=read_arm_positions, daemon=True).start()
                 elif cmd == 'arm_move':
                     if arm_lock.locked():raise RuntimeError('机械臂单步进行中，请稍后操作')
                     i, p, ms = int(req['id']), int(req['pulse']), int(req['ms'])
-                    if i not in (0, 1, 2) or not 500 <= p <= 2500 or not 1000 <= ms <= 5000:
+                    if i not in (0, 1, 2) or not 1000 <= ms <= 5000:
                         raise ValueError('Invalid servo parameters')
+                    if i == 2 and not 870 <= p <= 1315:
+                        raise ValueError('Gripper pulse must be 870..1315')
+                    if i != 2 and not 500 <= p <= 2500:
+                        raise ValueError('Servo pulse must be 500..2500')
                     fd = uart('/dev/ttyS2')
                     try:
                         os.write(fd, ('#%03dP%04dT%d!' % (i, p, ms)).encode()); termios.tcdrain(fd)
@@ -405,9 +698,10 @@ def main():
             except Exception as e:
                 emit(type='error', text=str(e))
     finally:
+        if live:live.close()
         stream_stop.set()
         if worker and worker.is_alive():
-            worker.join(3)
+            worker.join(6)
         with uart_lock:
             try:
                 stop()
@@ -415,6 +709,9 @@ def main():
                 pass
         if motor is not None:
             os.close(motor)
+        if video_pipe:
+            try:os.unlink(video_pipe);os.rmdir(video_directory)
+            except OSError:pass
 
 
 if __name__ == '__main__':

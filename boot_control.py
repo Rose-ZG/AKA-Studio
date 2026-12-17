@@ -101,7 +101,7 @@ class BootWorker(QThread):
                 result = self.command('cat /proc/mounts', b'STARRY_CHECK#')
                 if not re.search(rb'[\r\n]/dev/mmcblk0p2 / ext4 ro(?: |\r|\n)', result):
                     raise RuntimeError('根分区只读状态未通过核对')
-                self.message.emit('StarryOS 已启动，正在恢复 SD 卡保存的 ROSE 热点与 SSH')
+                self.message.emit('StarryOS 已启动，正在恢复已保存的 Wi-Fi 配置与 SSH')
                 directory = '/tmp/aka-studio-boot-'+uuid.uuid4().hex[:12]
                 self.command('umask 077; mkdir '+directory, b'STARRY_CHECK#')
                 source = base64.b64encode((self.resources/'starry_wifi.py').read_bytes()).decode()
@@ -109,8 +109,8 @@ class BootWorker(QThread):
                     self.command("printf '%s' '"+source[i:i+320]+"' >> "+directory+'/wifi.b64', b'STARRY_CHECK#')
                 result = self.command('base64 -d '+directory+'/wifi.b64 > '+directory+'/wifi.py; python3 '+directory+'/wifi.py',
                                       b'STARRY_CHECK#', seconds=25)
-                if b'SAVED_ROSE_WEXT_ACCEPTED' not in result:
-                    raise RuntimeError('ROSE 热点配置未成功；请通过串口检查保存的配置')
+                if b'SAVED_WPA2_WEXT_ACCEPTED' not in result:
+                    raise RuntimeError('Wi-Fi 配置未成功；请检查已保存网络或设置 starry_wifi.py 的 NETWORK_SSID')
                 address = None
                 for _ in range(15):
                     result = self.command('ip -4 addr show wlan0', b'STARRY_CHECK#')
@@ -119,7 +119,7 @@ class BootWorker(QThread):
                         address = str(ipaddress.ip_address(match[1].decode())); break
                     self.cancel.wait(1)
                 if not address:
-                    raise RuntimeError('热点 DHCP 未分配地址，请确认 ROSE 热点已开启')
+                    raise RuntimeError('热点 DHCP 未分配地址，请确认所选 Wi-Fi 已开启')
                 config = ('Port 2222\nAddressFamily inet\nListenAddress '+address+'\n'
                     'PidFile '+directory+'/sshd.pid\nHostKey /etc/ssh/ssh_host_ed25519_key\n'
                     'AuthorizedKeysFile /root/.ssh/authorized_keys\nPermitRootLogin prohibit-password\n'

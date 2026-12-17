@@ -44,7 +44,7 @@ class SerialFixture:
         elif text.startswith('cat /proc/mounts'):
             reply = b'\n/dev/mmcblk0p2 / ext4 ro 0 0\n'
         elif '; python3 ' in text:
-            reply = b'\nSAVED_ROSE_WEXT_ACCEPTED\n'
+            reply = b'\nSAVED_WPA2_WEXT_ACCEPTED\n'
         elif text.startswith('ip -4'):
             reply = b'inet 172.20.10.2/28'
         elif text.startswith('/sbin/sshd'):

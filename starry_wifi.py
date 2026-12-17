@@ -1,36 +1,124 @@
-"""Use a saved WPA2 profile through the verified StarryOS WEXT ABI.
+"""Connect a saved WPA2-Personal profile through the StarryOS WEXT ABI.
 
-Run on the board. Credentials stay in memory and are never printed.
+Run on the board, not Windows. Passwords and derived keys are never printed.
 """
-import ctypes
-import fcntl
+import argparse
 import hashlib
+from pathlib import Path
 import re
-import socket
-import struct
 
-text = open('/etc/wpa_supplicant.conf').read()
-profiles = re.findall(r'network\s*=\s*\{([^}]+)\}', text)
-for profile in profiles:
-    ssid = re.search(r'^\s*ssid="([^"\n]+)"', profile, re.M)
-    psk = re.search(r'^\s*psk=("[^"\n]+"|[0-9a-fA-F]{64})\s*$', profile, re.M)
-    if ssid and ssid[1] == 'ROSE' and psk:
-        break
-else:
-    raise SystemExit('SAVED_ROSE_PROFILE_MISSING')
-ssid_bytes = ssid[1].encode()
-secret = psk[1]
-pmk = (hashlib.pbkdf2_hmac('sha1', secret[1:-1].encode(), ssid_bytes, 4096, 32)
-       if secret.startswith('"') else bytes.fromhex(secret))
-iface = b'wlan0'.ljust(16, b'\0')
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-    fcntl.ioctl(sock.fileno(), 0x8b06, iface + struct.pack('I', 2) + bytes(12))
-    ssid_buffer = ctypes.create_string_buffer(ssid_bytes)
-    request = iface + struct.pack('QHH4x', ctypes.addressof(ssid_buffer), len(ssid_bytes), 1)
-    fcntl.ioctl(sock.fileno(), 0x8b1a, request)
-    key_buffer = ctypes.create_string_buffer(bytes(36) + struct.pack('HH', 4, 32) + pmk)
-    request = iface + struct.pack('QHH4x', ctypes.addressof(key_buffer), 72, 0)
-    fcntl.ioctl(sock.fileno(), 0x8b34, request)
-    fcntl.ioctl(sock.fileno(), 0x8b00, iface + bytes(16))
-    ctypes.memset(ctypes.addressof(key_buffer), 0, ctypes.sizeof(key_buffer))
-print('SAVED_ROSE_WEXT_ACCEPTED')
+# Option 1 (recommended): python3 starry_wifi.py --ssid "MyRobotWiFi"
+# Option 2: set NETWORK_SSID below, then run without command-line arguments.
+# Use the exact name, including case and spaces. Never put a password here.
+# With no name, exactly one enabled WPA2 profile must exist; ambiguity fails.
+NETWORK_SSID = ""
+# Change this path or use --config if Linux saves profiles elsewhere.
+CONFIG_PATH = "/etc/wpa_supplicant.conf"
+
+
+def value_bytes(value):
+    """Decode quoted UTF-8/escaped bytes, or an unquoted hexadecimal value."""
+    if not value.startswith('"'):
+        return bytes.fromhex(value)
+    output = bytearray()
+    text = value[1:-1]
+    i = 0
+    escapes = {'\\': b'\\', '"': b'"', 'n': b'\n', 'r': b'\r', 't': b'\t', 'e': b'\x1b'}
+    while i < len(text):
+        if text[i] != '\\':
+            output.extend(text[i].encode('utf-8'))
+        else:
+            i += 1
+            if i >= len(text):
+                raise ValueError('Invalid quoted Wi-Fi value')
+            if text[i] == 'x':
+                if not re.fullmatch('[0-9a-fA-F]{2}', text[i+1:i+3]):
+                    raise ValueError('Invalid Wi-Fi hexadecimal escape')
+                output.append(int(text[i+1:i+3], 16))
+                i += 2
+            elif text[i] in escapes:
+                output.extend(escapes[text[i]])
+            else:
+                raise ValueError('Unsupported Wi-Fi escape')
+        i += 1
+    return bytes(output)
+
+
+def select_profile(text, ssid=None):
+    """Select an enabled WPA2-PSK profile without exposing its credentials."""
+    profiles = []
+    pattern = r'^\s*network\s*=\s*\{\s*(?:#.*)?$([\s\S]*?)^\s*\}\s*(?:#.*)?$'
+    for body in re.findall(pattern, text, re.M):
+        fields = dict(re.findall(r'^\s*(\w+)\s*=\s*("(?:\\.|[^"\\])*"|[^#\s]+)\s*(?:#.*)?$', body, re.M))
+        if fields.get('disabled', '0') == '1' or not {'ssid', 'psk'} <= fields.keys():
+            continue
+        if fields.get('key_mgmt', 'WPA-PSK') != 'WPA-PSK':
+            continue
+        try:
+            name = value_bytes(fields['ssid'])
+        except ValueError:
+            raise ValueError('Invalid saved SSID encoding') from None
+        if ssid is None or name == ssid.encode('utf-8'):
+            profiles.append((name, fields['psk']))
+    if not profiles:
+        raise ValueError('No matching enabled WPA2-PSK profile; save it in Linux first')
+    if len(profiles) != 1:
+        raise ValueError('Multiple profiles match; specify --ssid or edit NETWORK_SSID; remove duplicate entries')
+    name, secret = profiles[0]
+    if not 1 <= len(name) <= 32:
+        raise ValueError('SSID must contain 1 to 32 bytes')
+    try:
+        if secret.startswith('"'):
+            password = value_bytes(secret)
+            if not 8 <= len(password) <= 63:
+                raise ValueError()
+            pmk = hashlib.pbkdf2_hmac('sha1', password, name, 4096, 32)
+        else:
+            if not re.fullmatch('[0-9a-fA-F]{64}', secret):
+                raise ValueError()
+            pmk = bytes.fromhex(secret)
+    except ValueError:
+        raise ValueError('Invalid saved WPA2 passphrase or 64-digit PSK') from None
+    return name, pmk
+
+
+def connect(ssid_bytes, pmk):
+    # Keep the verified WEXT layout; this is not wpa_supplicant's control API.
+    import ctypes
+    import fcntl
+    import socket
+    import struct
+    iface = b'wlan0'.ljust(16, b'\0')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        fcntl.ioctl(sock.fileno(), 0x8b06, iface + struct.pack('I', 2) + bytes(12))
+        ssid_buffer = ctypes.create_string_buffer(ssid_bytes)
+        request = iface + struct.pack('QHH4x', ctypes.addressof(ssid_buffer), len(ssid_bytes), 1)
+        fcntl.ioctl(sock.fileno(), 0x8b1a, request)
+        key_buffer = ctypes.create_string_buffer(bytes(36) + struct.pack('HH', 4, 32) + pmk)
+        try:
+            request = iface + struct.pack('QHH4x', ctypes.addressof(key_buffer), 72, 0)
+            fcntl.ioctl(sock.fileno(), 0x8b34, request)
+            fcntl.ioctl(sock.fileno(), 0x8b00, iface + bytes(16))
+        finally:
+            ctypes.memset(ctypes.addressof(key_buffer), 0, ctypes.sizeof(key_buffer))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ssid', default=NETWORK_SSID or None, help='exact saved network name')
+    parser.add_argument('--config', default=CONFIG_PATH, help='saved wpa_supplicant configuration path')
+    parser.add_argument('--check', action='store_true', help='validate the profile only; do not connect')
+    args = parser.parse_args(argv)
+    try:
+        ssid_bytes, pmk = select_profile(Path(args.config).read_text(encoding='utf-8'), args.ssid)
+    except (OSError, UnicodeError, ValueError):
+        parser.error('Profile unavailable or invalid; check --config, enabled WPA2-PSK entries and --ssid')
+    if args.check:
+        print('WIFI_PROFILE_OK')
+        return
+    connect(ssid_bytes, pmk)
+    print('SAVED_WPA2_WEXT_ACCEPTED')
+
+
+if __name__ == '__main__':
+    main()

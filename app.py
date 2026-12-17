@@ -1,6 +1,7 @@
 """AKA Studio — Windows Qt desktop console."""
 import base64
 from collections import deque
+from types import SimpleNamespace
 import hashlib
 import json
 import os
@@ -17,7 +18,8 @@ from PySide6.QtGui import QPixmap, QImage, QFont, QFontDatabase, QIcon, QPainter
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
     QVBoxLayout, QFormLayout, QLineEdit, QPushButton, QLabel, QComboBox,
     QSpinBox, QCheckBox, QPlainTextEdit, QStackedWidget, QListWidget,
-    QFileDialog, QMessageBox, QSplitter, QGroupBox)
+    QFileDialog, QMessageBox, QSplitter, QGroupBox, QGridLayout)
+from studio_widgets import GlassKey, RobotExplorer, THEMES, theme_style
 
 HERE = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
 WORK = Path(os.environ.get('AKA_STUDIO_HOME', str(Path.home()/'.aka-studio')))
@@ -30,6 +32,20 @@ def mix_keys(keys, speed):
     left, right = forward + turn * gain, forward - turn * gain
     scale = max(1, abs(left), abs(right))
     return round(left * speed / scale), round(right * speed / scale)
+
+
+ARM_MAPPING = {'U':(0,-1),'J':(0,1),'I':(1,1),'K':(1,-1),'O':(2,1),'L':(2,-1)}
+GRIPPER_OPEN_PULSE = 1315
+GRIPPER_CLOSE_PULSE = 870
+
+
+def arm_directions(keys):
+    values = [0, 0, 0]
+    for key in keys:
+        if key in ARM_MAPPING:
+            joint, direction = ARM_MAPPING[key]
+            values[joint] += direction
+    return [max(-1,min(1,value)) for value in values]
 
 
 def decode_profile(text):
@@ -55,19 +71,20 @@ class Window(QMainWindow):
         super().__init__()
         self.setWindowTitle('AKA Studio · Robot Console')
         self.setWindowIcon(QIcon(str(HERE / 'logo.ico')))
-        self.resize(1220, 810)
+        self.resize(1380, 940)
         self.settings = QSettings('QClab', 'AKA Studio')
         self.settings_timer = QTimer(self)
         self.settings_timer.setSingleShot(True)
         self.settings_timer.setInterval(250)
         self.settings_timer.timeout.connect(self.save_connection_settings)
-        self.proc = None; self.terminal = None; self.serial = None
+        self.video_starting=False
+        self.proc = None; self.video_proc = None; self.terminal = None; self.serial = None
         self.preflight = None; self.connect_cancelled = False; self.closing = False
         self.boot_job = None; self.worker_remote = ''
         self.pending = bytearray(); self.ready = False; self.vector = None
         self.binary_frame = None
         self.camera = None; self.scanner = None; self.pix = None
-        self.keys = set()
+        self.keys = set();self.arm_held=set();self.caps={};self.control_seq=0;self.control_sent={};self.manual_ready=True;self.manual_epoch=0
         self.frame_times = deque(maxlen=120); self.last_frame_log = 0
         shell = QWidget(); self.setCentralWidget(shell)
         layout = QHBoxLayout(shell); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
@@ -76,9 +93,10 @@ class Window(QMainWindow):
         logo = QLabel('AKA Studio'); logo.setObjectName('brand'); sl.addWidget(logo)
         subtitle = QLabel('机器人工作空间'); subtitle.setObjectName('muted'); sl.addWidget(subtitle)
         sl.addSpacing(28)
-        self.nav = QListWidget(); self.nav.addItems(['总览与画面', '连接设备', '运动控制', '系统终端'])
+        self.nav = QListWidget(); self.nav.addItems(['总览与画面', '连接设备', '运动控制', '系统终端', '机器人 · 3D'])
         sl.addWidget(self.nav); sl.addStretch()
         self.connection = QLabel('●  未连接'); self.connection.setWordWrap(True); sl.addWidget(self.connection)
+        self.theme_selector=QComboBox();self.theme_selector.addItems(list(THEMES));sl.addWidget(QLabel('界面风格'));sl.addWidget(self.theme_selector)
         self.boot_selector = QComboBox(); self.boot_selector.addItems(['选择下次启动系统…','厂商 Linux','StarryOS'])
         self.boot_selector.activated.connect(self.prepare_boot); sl.addWidget(self.boot_selector)
         self.boot_status = QLabel('选择系统后手动断电、上电'); self.boot_status.setWordWrap(True); sl.addWidget(self.boot_status)
@@ -88,33 +106,41 @@ class Window(QMainWindow):
         layout.addWidget(side)
         right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(32, 26, 32, 22)
         top = QHBoxLayout(); self.heading = QLabel('总览与画面'); self.heading.setObjectName('heading'); top.addWidget(self.heading); top.addStretch()
-        emergency = QPushButton('■  停止底盘'); emergency.setObjectName('stop'); emergency.clicked.connect(self.disable_drive); top.addWidget(emergency); rl.addLayout(top)
+        emergency = QPushButton('■  停止实时控制'); emergency.setObjectName('stop'); emergency.clicked.connect(self.stop_all); top.addWidget(emergency); rl.addLayout(top)
         self.pages = QStackedWidget(); rl.addWidget(self.pages)
         self.make_overview(); self.make_connection(); self.make_control(); self.make_terminal()
+        self.explorer=RobotExplorer();self.pages.addWidget(self.explorer)
         self.nav.currentRowChanged.connect(self.select_page); self.nav.setCurrentRow(0)
         layout.addWidget(right)
-        self.drive_timer = QTimer(self); self.drive_timer.setInterval(120); self.drive_timer.timeout.connect(self.drive_tick)
+        self.drive_timer = QTimer(self); self.drive_timer.setInterval(80); self.drive_timer.timeout.connect(self.drive_tick)
         QApplication.instance().installEventFilter(self)
         self.serial_timer = QTimer(self); self.serial_timer.setInterval(60); self.serial_timer.timeout.connect(self.read_serial); self.serial_timer.start()
         self.last_frame = 0
         self.stale_timer = QTimer(self); self.stale_timer.setInterval(1000); self.stale_timer.timeout.connect(self.frame_age); self.stale_timer.start()
-        self.setStyleSheet('''
-        QMainWindow,QWidget {background:#f5f5f7;color:#1d1d1f;font-family:"Microsoft YaHei UI";font-size:14px;}
-        #sidebar {background:#eaeaf0;border-right:1px solid #dedee5;}
-        #brand {font-size:21px;font-weight:650;background:transparent;} #heading {font-size:29px;font-weight:650;}
-        #muted {color:#757580;} QListWidget {border:0;background:transparent;outline:0;}
-        QListWidget::item {padding:13px 10px;margin:3px 0;border-radius:9px;}
-        QListWidget::item:selected {background:#d9e7fc;color:#0066cc;}
-        QGroupBox {background:white;border:1px solid #e3e3e8;border-radius:14px;margin-top:16px;padding:20px 16px 12px;}
-        QGroupBox::title {subcontrol-origin:margin;left:16px;padding:0 6px;}
-        QPushButton {background:#e9e9ee;border:0;border-radius:9px;padding:10px 16px;}
-        QPushButton:hover {background:#dadae2;} QPushButton:pressed {background:#bed7fa;}
-        QPushButton:disabled {color:#999;background:#ededf1;}
-        #primary {background:#007aff;color:white;} #stop {background:#ffebe9;color:#c42620;font-weight:600;}
-        QLineEdit,QComboBox,QSpinBox {background:white;border:1px solid #d6d6df;border-radius:7px;padding:8px;}
-        QPlainTextEdit {background:#202127;color:#d9e2ee;border:0;border-radius:10px;font-family:Consolas;font-size:12px;}
-        QCheckBox {background:transparent;} QLabel {background:transparent;}
-        ''')
+        self.theme_selector.setCurrentText(self.settings.value('theme','雾银晨光'))
+        self.theme_selector.currentTextChanged.connect(self.apply_theme)
+        self.apply_theme(self.theme_selector.currentText())
+
+    def apply_theme(self,name):
+        if name not in THEMES:return
+        self.setStyleSheet(theme_style(name));self.settings.setValue('theme',name)
+        for caps in self.caps.values():
+            for cap in caps:cap.material=name;cap.update()
+        self.explorer.view.material=name
+
+    def keycap(self,key,caption):
+        cap=GlassKey(key,caption);self.caps.setdefault(key,[]).append(cap)
+        cap.pressed.connect(lambda:self.set_held(key,True))
+        cap.released.connect(lambda:self.set_held(key,False))
+        return cap
+
+    def set_held(self,key,pressed):
+        held=self.arm_held if key in ARM_MAPPING else self.keys
+        allowed=self.arm_keys.isChecked() if key in ARM_MAPPING else self.enable.isChecked()
+        if pressed and allowed and self.manual_ready:held.add(key)
+        else:held.discard(key)
+        for cap in self.caps.get(key,[]):cap.setDown(key in held);cap.update()
+        self.update_keys()
 
     def page(self):
         w = QWidget(); box = QVBoxLayout(w); box.setContentsMargins(0, 16, 0, 0); box.setSpacing(14); self.pages.addWidget(w); return box
@@ -128,22 +154,36 @@ class Window(QMainWindow):
         b = self.page()
         b.addWidget(QLabel('实时感知，让每一步都有反馈。'))
         self.image = QLabel('连接小车，开启实时画面'); self.image.setAlignment(Qt.AlignCenter)
-        self.image.setMinimumSize(480, 310); self.image.setStyleSheet('background:#e8e9ee;border-radius:16px;color:#7b7d87;font-size:20px;')
+        self.image.setMinimumSize(480, 240); self.image.setObjectName('cameraSurface')
         b.addWidget(self.image, 1)
         row = QHBoxLayout(); self.detect = QCheckBox('板端 TPU 识别叠加'); self.detect.setChecked(True); row.addWidget(self.detect)
         self.video_fps = QComboBox(); self.video_fps.addItems(['5 FPS','10 FPS','15 FPS','20 FPS']); self.video_fps.setCurrentIndex(2)
         row.addWidget(self.video_fps)
-        row.addStretch(); row.addWidget(self.button('开启画面', self.start_video, True)); row.addWidget(self.button('停止画面', lambda: self.send(cmd='video_stop'))); b.addLayout(row)
+        row.addStretch(); row.addWidget(self.button('开启画面', self.start_video, True)); row.addWidget(self.button('停止画面', self.stop_video)); b.addLayout(row)
         self.frame_status = QLabel('尚无画面 · 视频仅经 SSH 传输'); b.addWidget(self.frame_status)
         row=QHBoxLayout()
         self.preview_enable=QCheckBox('启用底盘 · WASD');row.addWidget(self.preview_enable)
         self.preview_speed=QSpinBox();self.preview_speed.setRange(15,60);self.preview_speed.setValue(25)
         row.addWidget(QLabel('速度 %'));row.addWidget(self.preview_speed)
         self.arm_keys=QCheckBox('启用机械臂按键');row.addWidget(self.arm_keys)
-        self.arm_step=QSpinBox();self.arm_step.setRange(10,100);self.arm_step.setValue(40)
-        row.addWidget(QLabel('单步脉宽'));row.addWidget(self.arm_step);row.addStretch();b.addLayout(row)
-        b.addWidget(QLabel('底盘：按住 WASD，松开停车  ·  机械臂：I/K → ID 0，O/L → ID 1，U/J → ID 2（每按一次 ±单步）'))
-        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(600); self.log.setMaximumHeight(145); b.addWidget(self.log)
+        self.arm_keys.setToolTip('启用手动控制时暂停 TPU 识别，保持原图预览；等待就绪提示后按键，取消启用后恢复识别。')
+        self.preview_enable.setToolTip('手动操作优先：暂停识别并等待在途推理结束，避免旧指令迟到执行。')
+        self.arm_step=QSpinBox();self.arm_step.setRange(10,550);self.arm_step.setValue(120);self.arm_step.setSuffix(' 单位/秒')
+        self.arm_keys.toggled.connect(self.arm_mode_changed)
+        row.addWidget(QLabel('机械臂速度'));row.addWidget(self.arm_step);row.addStretch();b.addLayout(row)
+        keys=QHBoxLayout()
+        pad=QGridLayout();pad.addWidget(self.keycap('W','前进'),0,1)
+        for col,(key,caption) in enumerate([('A','左转'),('S','后退'),('D','右转')]):pad.addWidget(self.keycap(key,caption),1,col)
+        keys.addLayout(pad,1)
+        joints=QGridLayout()
+        for col,(up,down,title) in enumerate([('U','J','底部 · ID 0'),('I','K','中段 · ID 1'),('O','L','夹爪 · ID 2')]):
+            label=QLabel(title);label.setAlignment(Qt.AlignCenter);joints.addWidget(label,0,col)
+            joints.addWidget(self.keycap(up,'张开' if col==2 else '抬升'),1,col)
+            joints.addWidget(self.keycap(down,'夹合' if col==2 else '下降'),2,col)
+        keys.addLayout(joints,1);b.addLayout(keys)
+        self.control_status=QLabel('长按连续操作 · 多键联动 · 松开更新停止目标 · 速度为脉宽单位/秒，不是扭矩')
+        self.control_status.setWordWrap(True);b.addWidget(self.control_status)
+        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(600); self.log.setMaximumHeight(90); b.addWidget(self.log)
 
     def make_connection(self):
         b = self.page(); form = QFormLayout()
@@ -178,7 +218,7 @@ class Window(QMainWindow):
         for buttons in [[('W · 前进',1,1)],[('A · 左转',-1,1),('S · 后退',-1,-1),('D · 右转',1,-1)]]:
             row=QHBoxLayout()
             for name,l,r in buttons:
-                key=QPushButton(name);key.setMinimumHeight(58);key.pressed.connect(lambda l=l,r=r:self.begin_drive(l,r));key.released.connect(self.stop_drive);row.addWidget(key)
+                key=self.keycap(name[0],name.split(' · ')[-1]);row.addWidget(key)
             b.addLayout(row)
         group=QGroupBox('机械臂 · 单关节'); form=QFormLayout(group)
         self.joint=QSpinBox();self.joint.setRange(0,2)
@@ -187,8 +227,8 @@ class Window(QMainWindow):
         form.addRow('舵机 ID',self.joint);form.addRow('目标脉宽（不是角度）',self.pulse);form.addRow('动作时长 ms',self.duration)
         form.addRow(self.button('初始化已验证的 UART2 引脚',lambda:self.send(cmd='arm_uart')))
         form.addRow(self.button('读取三关节位置',lambda:self.send(cmd='arm_read')))
-        form.addRow(self.button('执行单关节动作…',self.move_arm));b.addWidget(group)
-        hint=QLabel('0 号回位偏差及温度单位尚未解决。界面不提供整臂自动抓取。\nUART2 需按已验证的 A28/A29 复用配置启用，连接不会自动改引脚。');hint.setWordWrap(True);b.addWidget(hint);b.addStretch()
+        b.addWidget(group)
+        hint=QLabel('U/J → 底部 0 号，I/K → 中段 1 号，O/L → 夹爪 2 号。\n长按速度单位为脉宽单位/秒。0 号前伸抬升问题尚待排查，当前不执行整臂自动抓取。');hint.setWordWrap(True);b.addWidget(hint);b.addStretch()
 
     def make_terminal(self):
         b=self.page();row=QHBoxLayout();self.term_mode=QComboBox();self.term_mode.addItems(['SSH · 当前系统 Shell','串口 · 登录 / U-Boot / 系统启动'])
@@ -200,7 +240,7 @@ class Window(QMainWindow):
         hint=QLabel('左下角选择下一次启动的系统，再手动断电、上电。保持 COM11 连接。\nStarryOS 使用已核验镜像及临时启动参数；不保存 U-Boot 环境。SSH Shell 为文本命令通道。');hint.setWordWrap(True);b.addWidget(hint)
 
     def select_page(self,n):
-        if hasattr(self,'drive_timer') and self.pages.currentIndex() in (0,2) and n not in (0,2):self.stop_drive()
+        if hasattr(self,'drive_timer') and self.pages.currentIndex() in (0,2) and n not in (0,2):self.stop_drive();self.stop_arm()
         self.pages.setCurrentIndex(n);self.heading.setText(self.nav.item(n).text())
     def message(self,s): self.log.appendPlainText(time.strftime('%H:%M:%S  ')+s)
     def fail(self,s): self.message(s);QMessageBox.warning(self,'AKA Studio',s)
@@ -274,30 +314,48 @@ class Window(QMainWindow):
         self.proc.started.connect(lambda:self.proc.write((source+'\n').encode()) if self.proc else None)
         self.proc.start('ssh',args+[remote]);self.connection.setText('●  正在连接…')
 
-    def read_agent(self):
-        self.pending.extend(bytes(self.proc.readAllStandardOutput()))
+    def read_agent(self,source=None,video_channel=False):
+        source=source or self.proc
+        if source is None or (video_channel and source is not self.video_proc):return
+        state=self.video_state if video_channel else self
+        state.pending.extend(bytes(source.readAllStandardOutput()))
         newest=None
         while True:
-            if self.binary_frame is not None:
-                length=self.binary_frame['length']
-                if len(self.pending)<length:break
-                data=self.binary_frame;data['jpeg_bytes']=bytes(self.pending[:length])
-                del self.pending[:length];self.binary_frame=None;newest=data;continue
-            if b'\n' not in self.pending:break
-            line,_,rest=self.pending.partition(b'\n');self.pending=bytearray(rest)
+            if state.binary_frame is not None:
+                length=state.binary_frame['length']
+                if len(state.pending)<length:break
+                data=state.binary_frame;data['jpeg_bytes']=bytes(state.pending[:length])
+                del state.pending[:length];state.binary_frame=None;newest=data;continue
+            if b'\n' not in state.pending:break
+            line,_,rest=state.pending.partition(b'\n');state.pending=bytearray(rest)
             try:data=json.loads(line)
             except Exception:self.message(line.decode(errors='replace'));continue
             kind=data.get('type');text=data.get('text','')
-            if kind=='hello':self.ready=True;self.connection.setText('●  SSH 已连接\n'+text);self.message(text)
+            if kind=='manual_ready':
+                if data.get('epoch')==self.manual_epoch:
+                    self.manual_ready=True
+                    self.control_status.setText('手动控制就绪 · 识别已暂停' if data.get('active') else '手动控制已停用 · 识别恢复')
+            elif kind=='video_channel':
+                if not video_channel:self.open_video_channel(data.get('path',''))
+            elif kind=='control_ack':
+                sent=self.control_sent.pop(data.get('seq'),None)
+                if sent:self.control_status.setText('控制确认往返 %.0f ms · 不含机械运动时间'%((time.monotonic()-sent)*1000))
+            elif kind=='joint_position':
+                self.joint_feedback=getattr(self,'joint_feedback',{})
+                self.joint_feedback[data['id']]=data['pulse']
+            elif kind=='hello':
+                if video_channel:source.write((json.dumps(self.video_request)+'\n').encode())
+                else:self.ready=True;self.connection.setText('●  SSH 已连接\n'+text);self.message(text)
             elif kind=='frame':
                 if 'length' in data:
                     if not 4<=data['length']<=2*1024*1024:
                         self.message('无效画面长度');self.disconnect();return
-                    self.binary_frame=data
+                    state.binary_frame=data
                 else:newest=data
             elif kind=='error':
                 self.message('错误 · '+text)
                 if self.vector:self.stop_drive()
+                if self.arm_held:self.stop_arm()
             elif kind!='ack':self.message(text)
         if newest:self.display_frame(newest)
 
@@ -318,7 +376,9 @@ class Window(QMainWindow):
         while self.frame_times and now-self.frame_times[0]>3:self.frame_times.popleft()
         fps=(len(self.frame_times)-1)/(now-self.frame_times[0]) if len(self.frame_times)>1 else 0
         status='%.1f FPS · %d × %d'%(fps,pix.width(),pix.height())
-        if self.detect.isChecked():
+        if data.get('detect_paused'):
+            status+=' · 识别暂停 / 手动操作优先'
+        elif self.detect.isChecked():
             status+=(' · 识别采样 %.1f 秒前 / %s ms'%(age,data.get('infer_ms')) if age is not None else ' · 模型加载中')
         self.frame_status.setText(status)
         if now-self.last_frame_log>3:
@@ -328,73 +388,147 @@ class Window(QMainWindow):
         if self.proc and self.ready:self.proc.write((json.dumps(data)+'\n').encode());return True
         self.message('请先连接 SSH');return False
     def disconnected(self,*args):
-        self.keys.clear()
+        self.ready=False
+        self.stop_video()
+        self.keys.clear();self.arm_held.clear()
         self.arm_keys.setChecked(False);self.preview_enable.setChecked(False)
         self.ready=False;self.proc=None;self.vector=None;self.drive_timer.stop();self.enable.blockSignals(True);self.enable.setChecked(False);self.enable.blockSignals(False);self.connection.setText('●  未连接');self.message('SSH 连接已结束')
     def disconnect(self):
         self.connect_cancelled=True
         if self.preflight:self.preflight.kill()
-        if self.proc:self.stop_drive();self.proc.closeWriteChannel();QTimer.singleShot(1500,self.kill_agent)
+        self.stop_video()
+        if self.proc:self.stop_drive();self.stop_arm();self.proc.closeWriteChannel();QTimer.singleShot(1500,self.kill_agent)
     def kill_agent(self):
         if self.proc:self.proc.kill()
     def start_video(self):
+        if not self.ready:self.message('请先连接 SSH');return
+        if self.video_proc or self.video_starting:self.message('视频通道已打开，请先停止画面');return
         self.frame_times.clear();self.last_frame=0
-        self.send(cmd='video',root=self.root.text(),detect=self.detect.isChecked(),fps=int(self.video_fps.currentText().split()[0]),binary=True,inference_hz=1)
+        self.video_request=dict(cmd='video',root=self.root.text(),detect=self.detect.isChecked(),
+                                fps=int(self.video_fps.currentText().split()[0]),binary=True,inference_hz=1)
+        self.video_starting=True
+        self.send(cmd='video_channel');self.frame_status.setText('正在打开独立视频连接…')
+
+    def open_video_channel(self,path):
+        if not self.video_starting:return
+        self.video_starting=False
+        if not re.fullmatch(r'/tmp/aka-video-[A-Za-z0-9_-]+/frames\.fifo',path):
+            self.message('无效的视频通道路径');return
+        self.video_state=SimpleNamespace(pending=bytearray(),binary_frame=None)
+        process=QProcess(self);self.video_proc=process
+        request=dict(self.video_request)
+        process.readyReadStandardOutput.connect(lambda:self.read_agent(process,True))
+        process.readyReadStandardError.connect(lambda:self.message(bytes(process.readAllStandardError()).decode(errors='replace')))
+        process.finished.connect(lambda *args:self.video_finished(process))
+        process.started.connect(lambda:self.send(**request) if self.video_proc is process else None)
+        process.start('ssh',self.ssh_args()+['cat '+shlex.quote(path)])
+
+    def video_finished(self,process):
+        if self.video_proc is process:self.video_proc=None;self.frame_status.setText('视频通道已停止 · 控制连接保持独立')
+
+    def stop_video(self):
+        self.video_starting=False
+        process=self.video_proc
+        if process:
+            if self.ready:self.send(cmd='video_stop')
+            process.closeWriteChannel()
+            QTimer.singleShot(2500,lambda:process.kill() if process.state()!=QProcess.NotRunning else None)
+
     def paint_frame(self):
         if self.pix:self.image.setPixmap(self.pix.scaled(self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
     def resizeEvent(self,event):super().resizeEvent(event);self.paint_frame()
     def frame_age(self):
         if self.last_frame and time.monotonic()-self.last_frame>3:self.frame_status.setText('画面已过期 · 最后更新 %.0f 秒前'%(time.monotonic()-self.last_frame))
+    def sync_manual_priority(self):
+        if not self.ready:return
+        active=self.enable.isChecked() or self.arm_keys.isChecked()
+        self.manual_epoch+=1;self.manual_ready=not active
+        self.keys.clear();self.arm_held.clear();self.vector=None;self.drive_timer.stop()
+        self.drive_tick()
+        self.send(cmd='manual_priority',enabled=active,epoch=self.manual_epoch)
+        if active:self.control_status.setText('正在暂停识别，等待手动控制就绪…')
+
+    def arm_mode_changed(self,enabled):
+        if not enabled:self.stop_arm()
+        if hasattr(self,'drive_timer'):self.sync_manual_priority()
+
     def enable_drive(self,v):
         if v:
-            if not self.send(cmd='enable'):self.enable.setChecked(False)
+            if not self.send(cmd='enable'):self.enable.setChecked(False);return
         else:
             self.stop_drive()
             if self.ready:self.send(cmd='disable')
+        self.sync_manual_priority()
+
     def disable_drive(self):
         self.enable.setChecked(False)
         self.stop_drive()
     def eventFilter(self,obj,event):
-        arm_mapping={'I':(0,1),'K':(0,-1),'O':(1,1),'L':(1,-1),'U':(2,1),'J':(2,-1)}
-        if event.type() in (QEvent.KeyPress,QEvent.KeyRelease) and event.key() in tuple(ord(k) for k in arm_mapping):
-            focus=QApplication.focusWidget()
-            if (self.pages.currentIndex() in (0,2) and self.arm_keys.isChecked() and self.isActiveWindow()
-                    and not isinstance(focus,(QLineEdit,QPlainTextEdit,QSpinBox,QComboBox))):
-                if event.type()==QEvent.KeyPress and not event.isAutoRepeat():
-                    i,direction=arm_mapping[chr(event.key())]
-                    self.send(cmd='arm_jog',id=i,delta=direction*self.arm_step.value())
-                return True
-        if event.type() in (QEvent.KeyPress,QEvent.KeyRelease) and event.key() in (Qt.Key_W,Qt.Key_A,Qt.Key_S,Qt.Key_D):
-            name=chr(event.key())
-            if event.type()==QEvent.KeyRelease and name in self.keys:
-                if not event.isAutoRepeat():self.keys.discard(name);self.update_keys()
+        if event.type() in (QEvent.KeyPress,QEvent.KeyRelease) and event.key() in tuple(ord(k) for k in 'WASDUIOKJL'):
+            key=chr(event.key());held=self.arm_held if key in ARM_MAPPING else self.keys
+            if event.type()==QEvent.KeyRelease and key in held:
+                if not event.isAutoRepeat():self.set_held(key,False)
                 return True
             focus=QApplication.focusWidget()
-            if (self.pages.currentIndex() in (0,2) and self.enable.isChecked() and self.isActiveWindow()
+            allowed=self.arm_keys.isChecked() if key in ARM_MAPPING else self.enable.isChecked()
+            if (self.pages.currentIndex() in (0,2) and allowed and self.isActiveWindow()
                     and not isinstance(focus,(QLineEdit,QPlainTextEdit,QSpinBox,QComboBox))):
-                if not event.isAutoRepeat() and event.type()==QEvent.KeyPress:self.keys.add(name);self.update_keys()
+                if event.type()==QEvent.KeyPress and not event.isAutoRepeat():self.set_held(key,True)
                 return True
         return super().eventFilter(obj,event)
+
     def update_keys(self):
         vector=mix_keys(self.keys,self.speed.value())
-        if vector==(0,0):self.stop_drive(clear_keys=False)
-        elif self.enable.isChecked():
-            self.vector=vector;self.drive_tick();self.drive_timer.start()
+        self.vector=vector if vector!=(0,0) and self.enable.isChecked() else None
+        self.drive_tick()
+        if self.vector or self.arm_held:self.drive_timer.start()
+        else:self.drive_timer.stop()
+
     def begin_drive(self,l,r):
         if not self.enable.isChecked():return
         self.vector=(l*self.speed.value(),r*self.speed.value());self.drive_tick();self.drive_timer.start()
+
     def drive_tick(self):
-        if self.vector:self.send(cmd='drive',left=self.vector[0],right=self.vector[1])
+        if not self.ready:return
+        self.control_seq+=1;seq=self.control_seq
+        self.control_sent[seq]=time.monotonic()
+        if len(self.control_sent)>100:self.control_sent.pop(next(iter(self.control_sent)))
+        left,right=self.vector or (0,0)
+        self.send(cmd='control',left=left,right=right,
+                  joints=arm_directions(self.arm_held) if self.arm_keys.isChecked() else [0,0,0],
+                  speed=self.arm_step.value(),seq=seq)
+
+    def stop_arm(self):
+        self.arm_held.clear()
+        for key in ARM_MAPPING:
+            for cap in self.caps.get(key,[]):cap.setDown(False);cap.update()
+        if hasattr(self,'drive_timer'):
+            self.drive_tick()
+            if not self.vector:self.drive_timer.stop()
+
     def stop_drive(self,clear_keys=True):
         if clear_keys:self.keys.clear()
-        self.vector=None;self.drive_timer.stop()
-        if self.ready:self.send(cmd='stop')
+        self.vector=None
+        for key in 'WASD':
+            for cap in self.caps.get(key,[]):cap.setDown(False);cap.update()
+        if hasattr(self,'drive_timer'):
+            self.drive_tick()
+            if not self.arm_held:self.drive_timer.stop()
+
+    def stop_all(self):
+        self.arm_keys.setChecked(False);self.stop_arm();self.disable_drive()
+
     def changeEvent(self,e):
         super().changeEvent(e)
-        if e.type()==e.Type.ActivationChange and not self.isActiveWindow() and hasattr(self,'drive_timer'):self.stop_drive()
+        if e.type()==e.Type.ActivationChange and not self.isActiveWindow() and hasattr(self,'drive_timer'):
+            self.stop_drive();self.stop_arm()
     def move_arm(self):
         if not self.ready:self.message('请先连接 SSH');return
-        self.send(cmd='arm_move',id=self.joint.value(),pulse=self.pulse.value(),ms=self.duration.value())
+        joint = self.joint.value(); pulse = self.pulse.value()
+        if joint == 2:
+            pulse = max(GRIPPER_CLOSE_PULSE, min(GRIPPER_OPEN_PULSE, pulse))
+            self.pulse.setValue(pulse)
+        self.send(cmd='arm_move',id=joint,pulse=pulse,ms=self.duration.value())
     def prepare_boot(self,index):
         if index==0:return
         if self.boot_job and self.boot_job.isRunning():
@@ -496,8 +630,11 @@ class Window(QMainWindow):
             if not self.boot_job.wait(3000):event.ignore();return
         if self.preflight:self.preflight.kill();self.preflight.waitForFinished(1500)
         QApplication.instance().removeEventFilter(self)
-        self.stop_drive();self.close_serial()
+        self.stop_drive();self.stop_arm();self.close_serial()
         if self.camera:self.camera.release()
+        self.stop_video()
+        video_process=self.video_proc
+        if video_process and not video_process.waitForFinished(2000):video_process.kill();video_process.waitForFinished(500)
         terminal, process = self.terminal, self.proc
         if terminal:terminal.kill();terminal.waitForFinished(1500)
         if process:
