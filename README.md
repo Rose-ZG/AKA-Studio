@@ -28,7 +28,7 @@ AKA Studio 将原本分散在串口窗口、SSH 终端和控制脚本里的操�
 
 ## 工作空间
 
-<img src="assets/console.png" alt="AKA Studio：实时画面与键盘控制同页" width="1100" />
+<img src="assets/console.png" alt="AKA Studio 控制台，显示追球、机械臂复位和抓球位标定按钮" width="1100" />
 
 | 能力 | 你可以做什么 |
 | --- | --- |
