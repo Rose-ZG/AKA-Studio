@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#080f12">
+<meta name="description" content="AKA Studio 是 AKA-00 小车的开源 Windows 控制台。在线旋转、拆解模型，预览双形态工作台，下载 Windows x64 便携包。">
+<meta property="og:title" content="AKA Studio · AKA-00 机器人工作台">
+<meta property="og:image" content="https://rose-zg.github.io/AKA-Studio/assets/console.png">
+<title>AKA Studio — AKA-00 机器人工作台</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="logo.png">
+<link rel="stylesheet" href="web/site.css">
+<script defer src="web/site.js"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+<symbol id="download" viewBox="0 0 24 24"><path d="M12 3v13m-6-6 6 6 6-6M4 16v5h16v-5"/></symbol>
+<symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 4l9-1v8H1zm10.5-1.2L23 1v10H11.5zM1 12.5h9V21l-9-1zm10.5 0H23V23l-11.5-1.8z"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></symbol>
+<symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+<symbol id="spin" viewBox="0 0 24 24"><path d="M5 8a10 5 0 1 1-2 6M5 3v5h6"/></symbol>
+</svg>
+<header><div class="wrap bar">
+<a class="word" href="#top"><img src="logo.svg" alt="" width="37" height="37">AKA Studio</a>
+<nav aria-label="主导航"><a href="#viewer">整车模型</a><a href="#workspace">控制台</a><a href="#start">使用指南</a></nav>
+<a class="repo" href="https://github.com/Rose-ZG/AKA-Studio">GitHub <svg><use href="#arrow"/></svg></a>
+<a class="small" href="#get">下载 <svg><use href="#download"/></svg></a>
+</div></header>
+<main id="top">
+<div class="launch">
+<section class="hero wrap">
+<div class="intro">
+<div class="eyebrow"><i></i> ROBOT CONSOLE <b>/</b> V12</div>
+<h1>AKA Studio<span>.</span></h1>
+<h2>小车的视野与操控，尽在一屏。</h2>
+<p>专为 AKA-00 打造的 Windows 工作台。看实时画面，驾驶麦克纳姆轮底盘，控制三关节机械臂。</p>
+<div class="actions"><a class="cta" href="https://github.com/Rose-ZG/AKA-Studio/releases/latest/download/AKAStudio-Windows-x64.zip"><svg><use href="#windows"/></svg>下载 Windows 版<svg><use href="#download"/></svg></a><a class="more" href="#workspace">预览界面 <span>↓</span></a></div>
+<div class="fine">Windows 10 / 11 · x64　 ·　 ZIP　66.7 MiB　 ·　 免安装</div>
+</div>
+<div id="viewer" class="viewer" role="group" aria-label="AKA-00 可交互模型">
+<div class="scope">
+<div class="ticks"></div><div class="cross"></div>
+<div class="shadow"></div>
+<img id="poster" src="assets/robot/rover.png" fetchpriority="high" alt="AKA-00 小车，带四个麦克纳姆轮和三关节机械臂">
+<canvas id="robot" aria-label="左右拖动或按方向键旋转模型" width="760" height="760" tabindex="0" hidden></canvas>
+<span class="mark a">AKA–00 <br><small>SG2002</small></span><span class="mark b" id="angle">3D</span>
+</div>
+<div class="tools" hidden>
+<button id="rotate" title="自动环绕" aria-pressed="false"><svg><use href="#spin"/></svg>环绕</button>
+<button id="explode" aria-pressed="false"><svg><use href="#layers"/></svg>拆解</button>
+<button id="demo" aria-pressed="false"><svg><use href="#play"/></svg>捡球演示</button>
+</div>
+<div class="hint" id="hint">整车结构示意</div>
+</div>
+</section>
+<div class="rail"><div class="wrap specs">
+<div><strong>640 × 480</strong><span>实时视频预览</span></div>
+<div><strong>TPU</strong><span>板端目标识别</span></div>
+<div><strong>SSH + UART</strong><span>无线与串口连接</span></div>
+<div><strong>StarryOS / Linux</strong><span>双系统启动选择</span></div>
+</div></div>
+</div>
+<section id="workspace" class="light">
+<div class="wrap">
+<div class="sectiontop reveal"><div><div class="eyebrow">01　/　WORKSPACE</div><h2>切换视角，保持连接。</h2></div>
+<p>完整工作台适合调试。切到圆形窗口，专注看画面和操控小车。<br>在桌面端按 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> 即可切换。</p></div>
+<div class="switcher" role="group" aria-label="界面预览">
+<button data-page="console" aria-pressed="true">曜石黑</button><button data-page="light">极地白</button><button data-page="orbit">圆形窗口</button><button data-page="manual">手动操控</button><button data-page="structure">整车结构</button>
+</div>
+<div class="preview"><img id="screen" src="assets/console.png" alt="曜石黑控制台" width="1280" height="800" loading="lazy"></div>
+<div class="features">
+<article class="reveal"><b>01 / VISION</b><h3>看清识别结果</h3><p>视频与推理异步刷新。画面上叠加网球框，同时显示采样时间和推理耗时。</p></article>
+<article class="reveal"><b>02 / CONTROL</b><h3>双手分工操控</h3><p>左手 WASD 驾驶，右手 U/J、I/K、O/L 分别控制大臂、中臂和夹爪。松开按键停止对应动作。</p></article>
+<article class="reveal"><b>03 / DIAGNOSTICS</b><h3>跟踪每一步</h3><p>从串口启动、SSH 连接到关节回读，按时间查看日志，定位任务停在哪一步。</p></article>
+</div>
+</div>
+</section>
+<section class="wrap guide" id="start">
+<div class="reveal"><div class="eyebrow">02　/　QUICK START</div><h2>从桌面到实车。</h2><a class="more" href="https://github.com/Rose-ZG/AKA-Studio/blob/main/docs/DEPLOYMENT.md">查看板端部署指南 <svg><use href="#arrow"/></svg></a></div>
+<ol>
+<li><h3>解压便携包</h3><p>完整解压 ZIP，保留所有文件。进入 AKAStudio 目录，打开 AKAStudio.exe，无需安装 Python。</p></li>
+<li><h3>连接 AKA-00</h3><p>确认小车已部署系统和板端依赖。让电脑与小车接入同一网络，在「设备连接」填入 SSH 地址、端口和密钥信息。</p></li>
+<li><h3>先看画面，再操作</h3><p>在控制台开启画面，确认视频与识别结果持续更新。自动任务需要空载自检通过。实车回升仍在验证中，网页动画仅演示结构与动作。</p></li>
+</ol>
+</section>
+<section id="get" class="wrap"><div class="downloadbox">
+<div><div class="eyebrow">03　/　WINDOWS x64</div><h2>获取 AKA Studio</h2><p>v12　 ·　 Windows 10 / 11　 ·　 66.7 MiB</p></div>
+<div><a class="cta" href="https://github.com/Rose-ZG/AKA-Studio/releases/latest/download/AKAStudio-Windows-x64.zip"><svg><use href="#windows"/></svg>下载便携版 ZIP<svg><use href="#download"/></svg></a>
+<div class="verify"><a href="https://github.com/Rose-ZG/AKA-Studio/releases/latest/download/SHA256SUMS.txt">SHA-256 校验</a><a href="https://github.com/Rose-ZG/AKA-Studio/releases/latest">发布说明 ↗</a></div></div>
+</div></section>
+</main>
+<footer class="wrap"><a class="word" href="#top"><img src="logo.svg" width="32" height="32" alt="">AKA Studio</a><a href="https://github.com/Rose-ZG/AKA-Studio#readme">项目文档</a><a href="#top">回到顶部 ↑</a></footer>
+</body></html>

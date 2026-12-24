@@ -22,7 +22,9 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
     QVBoxLayout, QFormLayout, QLineEdit, QPushButton, QLabel, QComboBox,
     QSpinBox, QCheckBox, QPlainTextEdit, QStackedWidget, QListWidget,
     QFileDialog, QMessageBox, QSplitter, QGroupBox, QGridLayout)
-from studio_widgets import GlassKey, RobotExplorer, THEMES, theme_style
+from PySide6.QtCore import QSize, QPropertyAnimation, QEasingCurve, QPoint
+from PySide6.QtWidgets import QScrollArea, QSizePolicy
+from studio_widgets import icon, Monitor, GlassKey, RobotExplorer, THEMES, theme_style
 
 HERE = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
 WORK = Path(os.environ.get('AKA_STUDIO_HOME', str(Path.home()/'.aka-studio')))
@@ -72,9 +74,9 @@ def decode_profile(text):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('AKA Studio · Robot Console')
+        self.setWindowTitle('AKA Studio  /  Robot Console')
         self.setWindowIcon(QIcon(str(HERE / 'logo.ico')))
-        self.resize(1380, 940)
+        self.resize(QSize(1360,860).boundedTo(QApplication.primaryScreen().availableGeometry().size()-QSize(32,65)))
         self.settings = QSettings('QClab', 'AKA Studio')
         self.settings_timer = QTimer(self)
         self.settings_timer.setSingleShot(True)
@@ -94,41 +96,152 @@ class Window(QMainWindow):
         self.camera = None; self.scanner = None; self.pix = None
         self.keys = set();self.arm_held=set();self.caps={};self.control_seq=0;self.control_sent={};self.manual_ready=True;self.manual_epoch=0
         self.frame_times = deque(maxlen=120); self.last_frame_log = 0
-        shell = QWidget(); self.setCentralWidget(shell)
-        layout = QHBoxLayout(shell); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(0)
-        side = QWidget(); side.setObjectName('sidebar'); side.setFixedWidth(215)
-        sl = QVBoxLayout(side); sl.setContentsMargins(24, 30, 24, 22)
-        logo = QLabel('AKA Studio'); logo.setObjectName('brand'); sl.addWidget(logo)
-        subtitle = QLabel('机器人工作空间'); subtitle.setObjectName('muted'); sl.addWidget(subtitle)
-        sl.addSpacing(28)
-        self.nav = QListWidget(); self.nav.addItems(['控制台', '设备', '网络', '结构', '终端'])
-        sl.addWidget(self.nav); sl.addStretch()
-        self.connection = QLabel('●  未连接'); self.connection.setWordWrap(True); sl.addWidget(self.connection)
-        self.theme_selector=QComboBox();self.theme_selector.addItems(list(THEMES));sl.addWidget(QLabel('界面风格'));sl.addWidget(self.theme_selector)
-        self.boot_selector = QComboBox(); self.boot_selector.addItems(['选择下次启动系统…','厂商 Linux','StarryOS'])
-        self.boot_selector.activated.connect(self.prepare_boot); sl.addWidget(self.boot_selector)
-        self.boot_status = QLabel('选择系统后手动断电、上电'); self.boot_status.setWordWrap(True); sl.addWidget(self.boot_status)
-        self.boot_cancel = QPushButton('取消启动监听'); self.boot_cancel.clicked.connect(self.cancel_boot)
-        self.boot_cancel.setVisible(False); sl.addWidget(self.boot_cancel)
-        sl.addWidget(QLabel('AKA-00 / SG2002'))
+        self.orbit=None
+        self.round_mode=False
+        self.shell=shell=QWidget()
+        shell.setObjectName('shell')
+        self.modes=QStackedWidget()
+        self.setCentralWidget(self.modes)
+        self.modes.addWidget(shell)
+        layout=QHBoxLayout(shell)
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(0)
+        side=QWidget()
+        side.setObjectName('sidebar')
+        side.setFixedWidth(193)
+        sl=QVBoxLayout(side)
+        sl.setContentsMargins(16,22,16,18)
+        sl.setSpacing(9)
+        mark=QHBoxLayout()
+        self.badge=QLabel()
+        mark.addWidget(self.badge)
+        logo=QLabel('AKA Studio')
+        logo.setObjectName('brand')
+        mark.addWidget(logo)
+        mark.addStretch()
+        sl.addLayout(mark)
+        sl.addSpacing(18)
+        self.nav=QListWidget()
+        self.nav.setObjectName('nav')
+        self.nav.addItems(['控制台','设备连接','无线网络','整车结构','终端'])
+        self.nav.setIconSize(QSize(20,20))
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sl.addWidget(self.nav,1)
+        self.connection=QLabel('●  未连接')
+        self.connection.setWordWrap(True)
+        sl.addWidget(self.connection)
+        self.boot_selector=QComboBox()
+        self.boot_selector.addItems(['选择启动系统','厂商 Linux','StarryOS'])
+        self.boot_selector.activated.connect(self.prepare_boot)
+        sl.addWidget(self.boot_selector)
+        self.boot_status=QLabel('选择系统后手动断电、上电')
+        self.boot_status.setObjectName('muted')
+        self.boot_status.setWordWrap(True)
+        sl.addWidget(self.boot_status)
+        self.boot_cancel=QPushButton('取消启动监听')
+        self.boot_cancel.clicked.connect(self.cancel_boot)
+        self.boot_cancel.hide()
+        sl.addWidget(self.boot_cancel)
+        sl.addSpacing(6)
+        self.theme_selector=QComboBox()
+        self.theme_selector.setAccessibleName('界面主题')
+        self.theme_selector.addItems(list(THEMES))
+        sl.addWidget(self.theme_selector)
+        self.orbit_button=self.button('圆形窗口',lambda:self.set_round(True))
+        sl.addWidget(self.orbit_button)
         layout.addWidget(side)
-        right = QWidget(); rl = QVBoxLayout(right); rl.setContentsMargins(32, 26, 32, 22)
-        top = QHBoxLayout(); self.heading = QLabel('总览与画面'); self.heading.setObjectName('heading'); top.addWidget(self.heading); top.addStretch()
-        emergency = QPushButton('■  停止实时控制'); emergency.setObjectName('stop'); emergency.clicked.connect(self.stop_all); top.addWidget(emergency); rl.addLayout(top)
-        self.pages = QStackedWidget(); rl.addWidget(self.pages)
-        self.make_overview(); self.make_connection(); self.make_network(); self.make_control(); self.make_terminal()
-        self.mission_controls.append(self.enable)
-        self.explorer=RobotExplorer();self.pages.addWidget(self.explorer)
-        self.nav.currentRowChanged.connect(self.select_page); self.nav.setCurrentRow(0)
+        right=QWidget()
+        right.setObjectName('body')
+        rl=QVBoxLayout(right)
+        rl.setContentsMargins(22,17,22,17)
+        rl.setSpacing(12)
+        top=QHBoxLayout()
+        self.heading=QLabel()
+        self.heading.setObjectName('heading')
+        top.addWidget(self.heading)
+        top.addSpacing(10)
+        code=QLabel('AKA-00   /   SG2002')
+        code.setObjectName('code')
+        top.addWidget(code)
+        top.addStretch()
+        self.quick=self.button('连接设备',lambda:self.nav.setCurrentRow(1))
+        top.addWidget(self.quick)
+        emergency=self.button('■   全部停止',self.stop_all)
+        emergency.setObjectName('stop')
+        top.addWidget(emergency)
+        rl.addLayout(top)
+        self.pages=QStackedWidget()
+        self.scroll=QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.pages)
+        rl.addWidget(self.scroll)
+        self.make_overview()
+        self.make_connection()
+        self.make_network()
+        self.make_terminal()
+        self.explorer=RobotExplorer()
+        self.pages.addWidget(self.explorer)
+        self.transition=None
+        self.nav.currentRowChanged.connect(self.select_page)
+        self.nav.setCurrentRow(0)
         layout.addWidget(right)
         self.drive_timer = QTimer(self); self.drive_timer.setInterval(80); self.drive_timer.timeout.connect(self.drive_tick)
         QApplication.instance().installEventFilter(self)
-        self.serial_timer = QTimer(self); self.serial_timer.setInterval(60); self.serial_timer.timeout.connect(self.read_serial); self.serial_timer.start()
+        self.serial_timer = QTimer(self); self.serial_timer.setInterval(60); self.serial_timer.timeout.connect(self.read_serial)
         self.last_frame = 0
         self.stale_timer = QTimer(self); self.stale_timer.setInterval(1000); self.stale_timer.timeout.connect(self.frame_age); self.stale_timer.start()
-        self.theme_selector.setCurrentText(self.settings.value('theme','浅雾'))
+        saved_theme=self.settings.value('theme','曜石黑')
+        self.theme_selector.setCurrentText(saved_theme if saved_theme in THEMES else '曜石黑')
         self.theme_selector.currentTextChanged.connect(self.apply_theme)
         self.apply_theme(self.theme_selector.currentText())
+        from PySide6.QtGui import QShortcut
+        self.shape_shortcut=QShortcut('Ctrl+Shift+O',self)
+        self.shape_shortcut.activated.connect(lambda:self.set_round(not self.round_mode))
+        self.orbit_button.setToolTip('切换圆形与经典窗口   Ctrl+Shift+O')
+
+    def set_round(self,enabled):
+        if self.round_mode==enabled:return
+        from PySide6.QtGui import QRegion
+        from PySide6.QtWidgets import QLayout
+        if self.keys or self.arm_held or self.vector:
+            self.stop_drive()
+            self.stop_arm()
+        self.round_mode=enabled
+        if enabled:
+            if not self.orbit:
+                from orbit import Orbit
+                self.orbit=Orbit(self)
+                self.modes.addWidget(self.orbit)
+                for caps in self.caps.values():
+                    for cap in caps:cap.material=self.theme_selector.currentText()
+            self.classic_geometry=self.saveGeometry()
+            self.classic_size=self.size()
+            self.classic_screen=self.screen().availableGeometry()
+            self.classic_maximized=self.isMaximized()
+            self.classic_flags=self.windowFlags()
+            bounds=self.screen().availableGeometry()
+            d=min(842,bounds.width()-14,bounds.height()-14)
+            center=self.frameGeometry().center()
+            self.setWindowState(Qt.WindowNoState)
+            self.layout().setSizeConstraint(QLayout.SetNoConstraint)
+            self.modes.setCurrentWidget(self.orbit)
+            self.setWindowFlag(Qt.FramelessWindowHint,True)
+            self.setFixedSize(d,d)
+            self.move(max(bounds.left(),min(center.x()-d//2,bounds.right()-d+1)),
+                      max(bounds.top(),min(center.y()-d//2,bounds.bottom()-d+1)))
+            self.setMask(QRegion(0,0,d,d,QRegion.Ellipse))
+        else:
+            self.clearMask()
+            self.setWindowFlags(self.classic_flags)
+            self.setMinimumSize(0,0)
+            self.setMaximumSize(16777215,16777215)
+            self.modes.setCurrentWidget(self.shell)
+            self.layout().setSizeConstraint(QLayout.SetDefaultConstraint)
+            self.restoreGeometry(self.classic_geometry)
+            if not self.classic_maximized and self.screen().availableGeometry()==self.classic_screen:
+                self.resize(self.classic_size)
+        self.show()
+        self.activateWindow()
 
     def apply_theme(self,name):
         if name not in THEMES:return
@@ -136,6 +249,13 @@ class Window(QMainWindow):
         for caps in self.caps.values():
             for cap in caps:cap.material=name;cap.update()
         self.explorer.view.material=name
+        self.explorer.view.update()
+        self.image.material=name
+        self.image.update()
+        self.badge.setPixmap(icon(6,THEMES[name][5]).pixmap(30,30))
+        self.orbit_button.setIcon(icon(5,THEMES[name][5]))
+        if self.orbit:self.orbit.refresh()
+        self.update_nav()
 
     def keycap(self,key,caption):
         cap=GlassKey(key,caption);self.caps.setdefault(key,[]).append(cap)
@@ -152,7 +272,7 @@ class Window(QMainWindow):
         self.update_keys()
 
     def page(self):
-        w = QWidget(); box = QVBoxLayout(w); box.setContentsMargins(0, 16, 0, 0); box.setSpacing(14); self.pages.addWidget(w); return box
+        w = QWidget(); box = QVBoxLayout(w); box.setContentsMargins(0, 0, 0, 0); box.setSpacing(14); self.pages.addWidget(w); return box
 
     def button(self, text, handler, primary=False):
         b = QPushButton(text); b.clicked.connect(handler)
@@ -160,43 +280,76 @@ class Window(QMainWindow):
         return b
 
     def make_overview(self):
-        b = self.page()
-        b.addWidget(QLabel('实时感知，让每一步都有反馈。'))
-        self.image = QLabel('连接小车，开启实时画面'); self.image.setAlignment(Qt.AlignCenter)
-        self.image.setMinimumSize(480, 240); self.image.setObjectName('cameraSurface')
-        b.addWidget(self.image, 1)
-        row = QHBoxLayout(); self.detect = QCheckBox('板端 TPU 识别叠加'); self.detect.setChecked(True); row.addWidget(self.detect)
-        self.video_fps = QComboBox(); self.video_fps.addItems(['5 FPS','10 FPS','15 FPS','20 FPS']); self.video_fps.setCurrentIndex(2)
-        row.addWidget(self.video_fps)
-        row.addStretch(); row.addWidget(self.button('开启画面', self.start_video, True)); row.addWidget(self.button('停止画面', self.stop_video)); b.addLayout(row)
-        self.frame_status = QLabel('尚无画面 · 视频仅经 SSH 传输'); b.addWidget(self.frame_status)
-        row=QHBoxLayout()
-        self.preview_enable=QCheckBox('启用底盘 · WASD');row.addWidget(self.preview_enable)
-        self.preview_speed=QSpinBox();self.preview_speed.setRange(15,60);self.preview_speed.setValue(25)
-        row.addWidget(QLabel('速度 %'));row.addWidget(self.preview_speed)
-        self.arm_keys=QCheckBox('启用机械臂按键');row.addWidget(self.arm_keys)
-        self.arm_keys.setToolTip('启用手动控制时暂停 TPU 识别，保持原图预览；等待就绪提示后按键，取消启用后恢复识别。')
-        self.preview_enable.setToolTip('手动操作优先：暂停识别并等待在途推理结束，避免旧指令迟到执行。')
-        self.arm_step=QSpinBox();self.arm_step.setRange(10,550);self.arm_step.setValue(120);self.arm_step.setSuffix(' 单位/秒')
-        self.arm_keys.toggled.connect(self.arm_mode_changed)
-        row.addWidget(QLabel('机械臂速度'));row.addWidget(self.arm_step);row.addStretch();b.addLayout(row)
-        row=QHBoxLayout()
+        b=self.page()
+        columns=QHBoxLayout()
+        columns.setSpacing(16)
+        b.addLayout(columns)
+        left=QVBoxLayout()
+        right=QVBoxLayout()
+        columns.addLayout(left,7)
+        columns.addLayout(right,5)
+        for col in (left,right):col.setSpacing(14)
+        def card(col,stretch=0):
+            pane=QWidget()
+            pane.setObjectName('card')
+            layout=QVBoxLayout(pane)
+            layout.setContentsMargins(16,14,16,14)
+            layout.setSpacing(9)
+            col.addWidget(pane,stretch)
+            return layout
+        def label(text,role='muted'):
+            item=QLabel(text)
+            item.setObjectName(role)
+            return item
+        def bar(layout,*items):
+            row=QHBoxLayout()
+            row.setSpacing(8)
+            for item in items:
+                if item is None:row.addStretch()
+                else:row.addWidget(item)
+            layout.addLayout(row)
+        cam=card(left,5)
+        self.detect=QCheckBox('TPU 识别')
+        self.detect.setChecked(True)
+        self.video_fps=QComboBox()
+        self.video_fps.addItems(['5 FPS','10 FPS','15 FPS','20 FPS'])
+        self.video_fps.setCurrentIndex(2)
+        bar(cam,label('视觉监视','section'),None,self.detect,self.video_fps)
+        self.image=Monitor()
+        cam.addWidget(self.image,1)
+        self.frame_status=label('等待画面 · SSH 视频通道')
+        self.frame_status.setWordWrap(True)
+        self.frame_status.setMinimumWidth(50)
+        self.frame_status.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        self.play=self.button('开启画面',self.start_video)
+        self.pause=self.button('停止',self.stop_video)
+        bar(cam,self.frame_status,self.play,self.pause)
+        cam.itemAt(cam.count()-1).layout().setStretch(0,1)
+        journal=card(left,2)
+        self.log=QPlainTextEdit()
+        self.log.setObjectName('log')
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(600)
+        self.log.setMinimumHeight(65)
+        self.log.setPlaceholderText('连接设备后，运行记录将显示在这里。')
+        bar(journal,label('运行日志','section'),None,self.button('复制日志',lambda:QApplication.clipboard().setText(self.log.toPlainText())))
+        journal.addWidget(self.log,1)
+        task=card(right)
+        bar(task,label('自动任务','section'),None,label('AUTO  /  01','code'))
         self.mission_mode=None
         self.mission_sent=False
         self.mission_timer=QTimer(self)
         self.mission_timer.setInterval(250)
         self.mission_timer.timeout.connect(self.mission_tick)
-        self.follow_button=self.button('一键追球',lambda:self.begin_mission('follow'),True)
-        self.grab_button=self.button('追球并抓取',lambda:self.begin_mission('grab'))
-        self.fixed_button=self.button('原地下探',lambda:self.begin_mission('fixed'))
-        self.lift_button=self.button('夹取抬升',lambda:self.begin_mission('lift'))
-        self.drop_button=self.button('桶上松爪',lambda:self.begin_mission('drop'))
-        self.home_button=self.button('机械臂复位',lambda:self.begin_mission('home'))
-        self.lower_button=self.button('继续下探一步',lambda:self.begin_mission('lower'))
-        self.teach_button=self.button('记录抓球位',lambda:self.begin_mission('teach'))
+        self.cycle_button=self.button('追球    →    捡球    →    抬升',lambda:self.begin_mission('cycle'),True)
+        self.cycle_button.setMinimumHeight(39)
+        task.addWidget(self.cycle_button)
+        self.trial_button=self.button('空载自检',lambda:self.begin_mission('trial'))
+        self.release_button=self.button('松爪',lambda:self.begin_mission('release'))
         self.mission_stop=self.button('停止任务',self.cancel_mission)
         self.mission_stop.setEnabled(False)
         self.mission_stop.setObjectName('stop')
+        bar(task,self.trial_button,self.release_button,self.mission_stop)
         self.aim_x=QSpinBox()
         self.aim_x.setRange(180,340)
         self.aim_x.setValue(220)
@@ -204,32 +357,56 @@ class Window(QMainWindow):
         self.stop_area.setRange(25,60)
         self.stop_area.setSuffix('%')
         self.stop_area.setValue(40)
-        self.mission_controls=[self.home_button,self.lower_button,self.teach_button,self.follow_button,self.grab_button,self.fixed_button,self.lift_button,self.drop_button,self.aim_x,self.stop_area,self.preview_enable,self.arm_keys,self.detect]
-        for item in (self.follow_button,self.grab_button,self.fixed_button,self.lift_button,self.drop_button,self.mission_stop):
-            row.addWidget(item)
-        row.addStretch()
-        b.addLayout(row)
-        row=QHBoxLayout()
-        for button in (self.home_button,self.lower_button,self.teach_button):row.addWidget(button)
-        row.addStretch()
-        for item in (QLabel('瞄准 X'),self.aim_x,QLabel('停车面积'),self.stop_area):
-            row.addWidget(item)
-        b.addLayout(row)
-        self.mission_status=QLabel('追球到位自动停车 · 投桶前请手动对准桶口')
-        b.addWidget(self.mission_status)
-        keys=QHBoxLayout()
-        pad=QGridLayout();pad.addWidget(self.keycap('W','前进'),0,1)
-        for col,(key,caption) in enumerate([('A','左转'),('S','后退'),('D','右转')]):pad.addWidget(self.keycap(key,caption),1,col)
-        keys.addLayout(pad,1)
+        bar(task,label('瞄准 X'),self.aim_x,None,label('停车面积'),self.stop_area)
+        self.mission_status=label('首次运行请先移走网球，完成空载自检。','notice')
+        self.mission_status.setWordWrap(True)
+        self.mission_status.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        task.addWidget(self.mission_status)
+        manual=card(right,1)
+        bar(manual,label('手动操控','section'),None,label('MANUAL  /  02','code'))
+        self.preview_enable=QCheckBox('底盘')
+        self.preview_speed=QSpinBox()
+        self.preview_speed.setRange(15,60)
+        self.preview_speed.setValue(25)
+        self.preview_speed.setSuffix(' %')
+        self.enable=self.preview_enable
+        self.speed=self.preview_speed
+        self.enable.toggled.connect(self.enable_drive)
+        self.speed.valueChanged.connect(lambda _:self.update_keys() if self.keys else None)
+        self.arm_keys=QCheckBox('机械臂')
+        self.arm_keys.setToolTip('手动操作时暂停 TPU 识别，取消后恢复。')
+        self.preview_enable.setToolTip(self.arm_keys.toolTip())
+        self.arm_step=QSpinBox()
+        self.arm_step.setRange(10,550)
+        self.arm_step.setValue(120)
+        self.arm_step.setSuffix(' 单位/秒')
+        self.arm_keys.toggled.connect(self.arm_mode_changed)
+        bar(manual,self.preview_enable,None,label('速度上限'),self.preview_speed)
+        pad=QGridLayout()
+        pad.setSpacing(4)
+        pad.addWidget(self.keycap('W','前进'),0,1)
+        for col,(key,caption) in enumerate([('A','左转'),('S','后退'),('D','右转')]):
+            pad.addWidget(self.keycap(key,caption),1,col)
+        manual.addLayout(pad,1)
+        line=label('','divider')
+        line.setFixedHeight(1)
+        manual.addWidget(line)
+        bar(manual,self.arm_keys,None,label('关节速度'),self.arm_step)
         joints=QGridLayout()
-        for col,(up,down,title) in enumerate([('U','J','底部 · ID 0'),('I','K','中段 · ID 1'),('O','L','夹爪 · ID 2')]):
-            label=QLabel(title);label.setAlignment(Qt.AlignCenter);joints.addWidget(label,0,col)
+        joints.setSpacing(4)
+        for col,(up,down,title) in enumerate([('U','J','大臂  0'),('I','K','中臂  1'),('O','L','夹爪  2')]):
+            title=label(title)
+            title.setAlignment(Qt.AlignCenter)
+            joints.addWidget(title,0,col)
             joints.addWidget(self.keycap(up,'张开' if col==2 else '抬升'),1,col)
             joints.addWidget(self.keycap(down,'夹合' if col==2 else '下降'),2,col)
-        keys.addLayout(joints,1);b.addLayout(keys)
-        self.control_status=QLabel('长按连续操作 · 多键联动 · 松开更新停止目标 · 速度为脉宽单位/秒，不是扭矩')
-        self.control_status.setWordWrap(True);b.addWidget(self.control_status)
-        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(600); self.log.setMaximumHeight(90); b.addWidget(self.log)
+        manual.addLayout(joints,1)
+        self.control_status=label('按住运动，松开停止。手动控制时暂停识别。')
+        self.control_status.setWordWrap(True)
+        self.control_status.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        manual.addWidget(self.control_status)
+        self.mission_controls=[self.cycle_button,self.trial_button,self.release_button,
+                               self.aim_x,self.stop_area,self.preview_enable,self.arm_keys,self.detect]
 
     def make_connection(self):
         b = self.page(); form = QFormLayout()
@@ -244,16 +421,40 @@ class Window(QMainWindow):
             getattr(self,name).textChanged.connect(lambda _text:self.settings_timer.start())
         self.port.valueChanged.connect(lambda _value:self.settings_timer.start())
         for name, widget in [('主机地址',self.host),('SSH 端口',self.port),('用户名',self.user),('私钥路径',self.key),('板端应用目录',self.root),('known_hosts',self.known),('主机密钥别名',self.alias)]: form.addRow(name,widget)
-        box = QGroupBox('SSH 连接'); box.setLayout(form); b.addWidget(box)
+        box=QGroupBox('SSH 连接')
+        box.setLayout(form)
+        b.addWidget(box)
+        form.setHorizontalSpacing(22)
+        form.setVerticalSpacing(9)
         row = QHBoxLayout(); row.addWidget(self.button('连接 SSH',self.connect_ssh,True)); row.addWidget(self.button('断开',self.disconnect)); row.addWidget(self.button('导入配置 / 二维码图片',self.import_profile)); row.addWidget(self.button('摄像头扫码',self.scan_camera)); b.addLayout(row)
         self.qr_status=QLabel('二维码格式：aka00://172.20.10.2:22?user=root\n配置只填入地址，不自动连接或执行指令。'); self.qr_status.setWordWrap(True); b.addWidget(self.qr_status)
+        self.qr_status.setObjectName('muted')
+        ports=QGroupBox('串口与诊断')
+        b.addWidget(ports)
+        port_layout=QVBoxLayout(ports)
         row = QHBoxLayout(); self.com = QComboBox(); self.refresh_ports(); row.addWidget(self.com)
-        row.addWidget(self.button('刷新串口',self.refresh_ports)); row.addWidget(self.button('打开串口',self.open_serial)); row.addWidget(self.button('关闭串口',self.close_serial)); b.addLayout(row)
-        note=QLabel('串口：115200 / 8N1，DTR、RTS 关闭。用于主控登录、配网与启动日志。\nSSH 连接后仅部署临时代理，不会自动启动视频或执行动作。首次主机信任请在系统 SSH 终端核对指纹。'); note.setWordWrap(True); b.addWidget(note); b.addStretch()
+        row.addWidget(self.button('刷新串口',self.refresh_ports)); row.addWidget(self.button('打开串口',self.open_serial)); row.addWidget(self.button('关闭串口',self.close_serial))
+        self.read_arm=self.button('读取关节位置',self.read_positions)
+        row.addWidget(self.read_arm)
+        self.mission_controls.append(self.read_arm)
+        port_layout.addLayout(row)
+        self.port_note=QLabel()
+        self.port_note.setObjectName('code')
+        self.port_note.hide()
+        port_layout.addWidget(self.port_note)
+        note=QLabel('串口：115200 / 8N1，DTR、RTS 关闭。用于主控登录、配网与启动日志。\nSSH 连接后仅部署临时代理，不会自动启动视频或执行动作。首次主机信任请在系统 SSH 终端核对指纹。'); note.setWordWrap(True); note.setObjectName('muted'); port_layout.addWidget(note); b.addStretch()
+
+    def read_positions(self):
+        self.position_notes=[]
+        self.port_note.show()
+        self.port_note.setText('正在读取…' if self.send(cmd='arm_read') else '请先连接 SSH')
 
     def make_network(self):
         b = self.page()
-        b.addWidget(QLabel('先在这里准备网络，连接小车后再下发。密码只保存在本机配置文件和板端受限文件中。'))
+        info=QLabel('在本机管理 Wi-Fi 配置，连接小车后再下发。密码保存在本机和板端配置文件中。')
+        info.setWordWrap(True)
+        info.setObjectName('muted')
+        b.addWidget(info)
         form = QFormLayout()
         self.network_name = QLineEdit(); self.network_name.setPlaceholderText('例如：实验室网络')
         self.network_ssid = QLineEdit(); self.network_ssid.setPlaceholderText('区分大小写')
@@ -262,9 +463,9 @@ class Window(QMainWindow):
         form.addRow('配置名称', self.network_name); form.addRow('网络名称 SSID', self.network_ssid); form.addRow('网络密码', self.network_password)
         group = QGroupBox('手动添加 Wi‑Fi'); group.setLayout(form); b.addWidget(group)
         row = QHBoxLayout()
-        row.addWidget(self.button('保存网络', self.save_network, True)); row.addWidget(self.button('删除选中', self.delete_network)); row.addWidget(self.button('生成配置文件', self.export_network)); row.addWidget(self.button('下发到小车', self.deploy_network))
+        row.addWidget(self.button('新建',self.new_network)); row.addWidget(self.button('保存网络', self.save_network, True)); row.addWidget(self.button('删除选中', self.delete_network)); row.addWidget(self.button('生成配置文件', self.export_network)); row.addWidget(self.button('下发到小车', self.deploy_network))
         b.addLayout(row)
-        self.networks = QListWidget(); self.networks.setMinimumHeight(150); b.addWidget(self.networks)
+        self.networks = QListWidget(); self.networks.setObjectName('networks'); self.networks.setMinimumHeight(120); b.addWidget(self.networks)
         self.networks.currentRowChanged.connect(self.select_network)
         self.network_status = QLabel('尚未添加网络 · 也可直接导入已有 wpa_supplicant.conf'); self.network_status.setWordWrap(True); b.addWidget(self.network_status)
         row = QHBoxLayout(); row.addWidget(self.button('导入 wpa_supplicant.conf', self.import_network)); row.addWidget(self.button('打开配置目录', self.open_network_folder)); row.addStretch(); b.addLayout(row)
@@ -279,9 +480,16 @@ class Window(QMainWindow):
             self.network_items = [item for item in data if isinstance(item, dict) and item.get('ssid')]
         except (OSError, ValueError):
             self.network_items = []
+        self.network_status.setText(f'本机已保存 {len(self.network_items)} 个网络' if self.network_items else '尚未添加网络，可导入已有配置文件')
         self.networks.clear()
         for item in self.network_items:
             self.networks.addItem('%s  ·  %s' % (item.get('name') or '未命名网络', item['ssid']))
+
+    def new_network(self):
+        self.networks.setCurrentRow(-1)
+        for field in (self.network_name,self.network_ssid,self.network_password):field.clear()
+        self.network_name.setFocus()
+        self.network_status.setText('新建配置 · 保存后加入本机列表')
 
     def save_network(self):
         name, ssid, password = self.network_name.text().strip(), self.network_ssid.text(), self.network_password.text()
@@ -336,45 +544,49 @@ class Window(QMainWindow):
         remote = "umask 077; mkdir -p /etc/aka-studio; printf '%%s' %s | base64 -d > /etc/aka-studio/wpa_supplicant.conf; chmod 600 /etc/aka-studio/wpa_supplicant.conf"
         process = QProcess(self); process.setProcessChannelMode(QProcess.MergedChannels); process.finished.connect(lambda code, status: self.network_status.setText('已下发到板端 /etc/aka-studio/wpa_supplicant.conf' if code == 0 else '下发失败，请查看终端输出')); process.readyReadStandardOutput.connect(lambda: self.console.insertPlainText(bytes(process.readAllStandardOutput()).decode(errors='replace'))); process.start('ssh', self.ssh_args() + [remote % shlex.quote(encoded)])
 
-    def make_control(self):
-        b=self.page(); b.addWidget(QLabel('按住 W/S 前进或后退，A/D 转向，可组合联动。松开停车，保持启用。'))
-        self.enable = QCheckBox('启用底盘控制（取消勾选后停用）'); self.enable.toggled.connect(self.enable_drive); b.addWidget(self.enable)
-        self.preview_enable.toggled.connect(self.enable.setChecked)
-        self.enable.toggled.connect(self.preview_enable.setChecked)
-        self.speed=QSpinBox(); self.speed.setRange(15,60); self.speed.setValue(25)
-        self.speed.valueChanged.connect(lambda _:self.update_keys() if self.keys else None)
-        self.preview_speed.valueChanged.connect(self.speed.setValue)
-        self.speed.valueChanged.connect(self.preview_speed.setValue)
-        row=QHBoxLayout();row.addWidget(QLabel('速度上限 %'));row.addWidget(self.speed);row.addStretch();b.addLayout(row)
-        for buttons in [[('W · 前进',1,1)],[('A · 左转',-1,1),('S · 后退',-1,-1),('D · 右转',1,-1)]]:
-            row=QHBoxLayout()
-            for name,l,r in buttons:
-                key=self.keycap(name[0],name.split(' · ')[-1]);row.addWidget(key)
-            b.addLayout(row)
-        group=QGroupBox('机械臂 · 单关节'); form=QFormLayout(group)
-        self.joint=QSpinBox();self.joint.setRange(0,2)
-        self.pulse=QSpinBox();self.pulse.setRange(500,2500);self.pulse.setValue(1500)
-        self.duration=QSpinBox();self.duration.setRange(1000,5000);self.duration.setValue(2000)
-        form.addRow('舵机 ID',self.joint);form.addRow('目标脉宽（不是角度）',self.pulse);form.addRow('动作时长 ms',self.duration)
-        form.addRow(self.button('初始化已验证的 UART2 引脚',lambda:self.send(cmd='arm_uart')))
-        form.addRow(self.button('读取三关节位置',lambda:self.send(cmd='arm_read')))
-        b.addWidget(group)
-        hint=QLabel('U/J → 底部 0 号，I/K → 中段 1 号，O/L → 夹爪 2 号。\n长按速度单位为脉宽单位/秒。0 号前伸抬升问题尚待排查，当前不执行整臂自动抓取。');hint.setWordWrap(True);b.addWidget(hint);b.addStretch()
-
     def make_terminal(self):
         b=self.page();row=QHBoxLayout();self.term_mode=QComboBox();self.term_mode.addItems(['SSH · 当前系统 Shell','串口 · 登录 / U-Boot / 系统启动'])
         row.addWidget(self.term_mode);row.addWidget(self.button('打开 SSH Shell',self.open_shell));b.addLayout(row)
         self.console=QPlainTextEdit();self.console.setReadOnly(True);self.console.setMaximumBlockCount(2000);b.addWidget(self.console,1)
+        self.console.setPlaceholderText("等待 SSH Shell 或串口输出…")
         self.command=QLineEdit();self.command.setPlaceholderText('输入命令，Enter 发送；密码不会保存到配置');self.command.returnPressed.connect(self.run_command)
         self.command.setEchoMode(QLineEdit.Normal);b.addWidget(self.command)
         self.secret=QCheckBox('隐藏输入（密码）');self.secret.toggled.connect(lambda v:self.command.setEchoMode(QLineEdit.Password if v else QLineEdit.Normal));b.addWidget(self.secret)
-        hint=QLabel('左下角选择下一次启动的系统，再手动断电、上电。保持 COM11 连接。\nStarryOS 使用已核验镜像及临时启动参数；不保存 U-Boot 环境。SSH Shell 为文本命令通道。');hint.setWordWrap(True);b.addWidget(hint)
+        hint=QLabel('通过左侧选择启动系统后手动断电、上电。保持主控串口连接。\nStarryOS 使用已核验镜像及临时启动参数；不保存 U-Boot 环境。SSH Shell 为文本命令通道。');hint.setWordWrap(True);b.addWidget(hint)
 
     def select_page(self,n):
         if hasattr(self,'drive_timer') and n != 0:self.stop_drive();self.stop_arm()
-        page_index = {0: 0, 1: 1, 2: 2, 3: 5, 4: 4}[n]
-        self.pages.setCurrentIndex(page_index);self.heading.setText(self.nav.item(n).text())
-    def message(self,s): self.log.appendPlainText(time.strftime('%H:%M:%S  ')+s)
+        page_index = (0,1,2,4,3)[n]
+        if self.transition:
+            self.transition.stop()
+            self.transition.targetObject().move(0,0)
+            self.transition.deleteLater()
+            self.transition=None
+        self.pages.setCurrentIndex(page_index)
+        self.nav.setFocus(Qt.OtherFocusReason)
+        self.heading.setText(self.nav.item(n).text())
+        self.quick.setVisible(n!=1)
+        self.quick.setText('管理设备' if self.ready else '连接设备')
+        self.scroll.verticalScrollBar().setValue(0)
+        self.scroll.horizontalScrollBar().setValue(0)
+        self.update_nav()
+        if self.isVisible():
+            page=self.pages.currentWidget()
+            self.transition=QPropertyAnimation(page,b'pos',self)
+            self.transition.setDuration(175)
+            self.transition.setStartValue(QPoint(0,14))
+            self.transition.setEndValue(QPoint(0,0))
+            self.transition.setEasingCurve(QEasingCurve.OutCubic)
+            self.transition.start()
+
+    def update_nav(self):
+        colors=THEMES[self.theme_selector.currentText()]
+        for i in range(self.nav.count()):
+            self.nav.item(i).setIcon(icon(i,colors[5 if i==self.nav.currentRow() else 4]))
+
+    def message(self,s):
+        self.log.appendPlainText(time.strftime('%H:%M:%S  ')+s)
+        if self.round_mode and not self.ready:self.orbit.status.setText(s[:56])
     def fail(self,s): self.message(s);QMessageBox.warning(self,'AKA Studio',s)
     def ssh_args(self):
         decode_profile(json.dumps(dict(host=self.host.text(),user=self.user.text(),port=self.port.value())))
@@ -515,6 +727,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
                     self.direct_video=identity.lower().startswith("starry")
                     self.handshake=None
                     self.ready=True
+                    self.quick.setText('管理设备')
                     self.connection.setText('●  SSH 已连接\n'+identity)
                     self.message(identity+' · 双向通信正常')
                 elif self.mission_probe and seq==self.mission_probe and self.mission_mode:
@@ -531,6 +744,11 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
                 self.message(text)
                 if data.get('done'):self.finish_mission(text)
                 else:self.mission_status.setText(text)
+            elif kind=='arm':
+                self.message(text)
+                if hasattr(self,'position_notes'):
+                    self.position_notes.append(text)
+                    self.port_note.setText('    /    '.join(self.position_notes[-3:]))
             elif kind=='manual_ready':
                 if data.get('epoch')==self.manual_epoch:
                     self.manual_ready=True
@@ -559,6 +777,9 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
                     state.binary_frame=data
                 else:newest=data
             elif kind=='error':
+                if hasattr(self,'position_notes') and len(self.position_notes)<3:
+                    self.port_note.setText(text)
+                    del self.position_notes
                 self.message('错误 · '+text)
                 if (self.video_token or self.direct_stream) and text.startswith(('Video:', 'Stop existing video')):
                     self.video_failed(text)
@@ -593,6 +814,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
         elif self.detect.isChecked():
             status+=(' · 识别采样 %.1f 秒前 / %s ms'%(age,data.get('infer_ms')) if age is not None else ' · 模型加载中')
         self.frame_status.setText(status)
+        self.frame_status.setToolTip(status)
         if now-self.last_frame_log>3:
             self.message(data.get('text','实时预览')+' · '+status);self.last_frame_log=now
 
@@ -609,6 +831,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
         self.handshake=None
         self.ready=False
         self.stop_video()
+        self.quick.setText('连接设备')
         self.keys.clear();self.arm_held.clear()
         self.arm_keys.setChecked(False);self.preview_enable.setChecked(False)
         self.ready=False;self.proc=None;self.vector=None;self.drive_timer.stop();self.enable.blockSignals(True);self.enable.setChecked(False);self.enable.blockSignals(False);self.connection.setText('●  未连接');self.message('SSH 连接已结束')
@@ -628,13 +851,14 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
         if self.enable.isChecked() or self.arm_keys.isChecked():
             self.message('请取消手动底盘和机械臂控制后再启动')
             return
-        if mode=='teach':
-            if QMessageBox.question(self,'记录抓球位','球心已在两指之间、指尖未碰桌面？确认后本次连接内按该路径自动夹球。')!=QMessageBox.Yes:return
-        if mode == 'drop':
-            if QMessageBox.question(self, '确认投桶', '已停车、夹爪位于桶口正上方且周围无人？确认后立即张开夹爪。') != QMessageBox.Yes:
-                return
-        elif mode in ('follow','grab') and (self.video_proc or self.video_starting or self.direct_stream) and not self.video_request.get('detect'):
-            self.message('请停止未启用识别的画面，再点一键追球')
+        prompt={
+            'release':'请确认球已有支撑或位于桶口上方，夹爪周围无人。立即松爪？',
+            'trial':'请移走球、清空机械臂行程，确认无异常发热或异响。预备位将下探再回升，抓球位将直接回升。首步使用反馈补偿，请勿手托。开始空载自检？',
+            'cycle':'小车将自动行驶、下探、夹球并回升。确认场地平整开阔，人员已离开运动范围？',
+        }
+        if mode in prompt and QMessageBox.question(self,'确认操作',prompt[mode],QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+        if mode in ('cycle','follow','grab') and (self.video_proc or self.video_starting or self.direct_stream) and not self.video_request.get('detect'):
+            self.message('请停止未启用识别的画面，再启动全流程')
             return
         self.mission_mode = mode
         self.mission_sent = False
@@ -644,7 +868,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
             control.setEnabled(False)
         self.mission_stop.setEnabled(True)
         self.mission_timer.start()
-        if mode in ('drop','fixed','lift','home','lower','teach'):
+        if mode not in ('cycle','follow','grab'):
             self.dispatch_mission()
         elif not self.video_proc and not self.video_starting and not self.direct_stream:
             self.detect.setChecked(True)
@@ -670,7 +894,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
             self.cancel_mission()
             self.message('超过 12 秒未收到任务进度，已请求停止，请检查设备')
             self.mission_status.setText('任务进度超时，已请求停止')
-        elif time.monotonic()-self.mission_started > (110 if self.mission_sent else 12):
+        elif time.monotonic()-self.mission_started > ((170 if self.mission_mode=='cycle' else 110) if self.mission_sent else 12):
             self.cancel_mission()
         elif self.mission_sent:
             self.send(cmd='mission_beat')
@@ -700,7 +924,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
         if self.video_proc or self.direct_stream:
             self.message('已有视频进程，请先停止画面')
             return
-        if self.mission_mode and self.mission_mode not in ('grab','follow'):
+        if self.mission_mode and self.mission_mode not in ('cycle','grab','follow'):
             self.message('机械臂任务期间不能启动视频')
             return
         self.frame_times.clear();self.last_frame=0
@@ -750,6 +974,7 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
         reason='视频 SSH 已退出，未收到首帧' if self.video_token else '视频通道已停止'
         self.video_token=None
         self.last_frame=0
+        self.clear_frame()
         self.frame_status.setText(reason)
         self.message(reason)
 
@@ -763,20 +988,31 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
             if self.ready:self.send(cmd='video_stop')
         process=self.video_proc
         self.video_proc=None
+        self.clear_frame()
         self.frame_status.setText('视频已停止')
         if process:
             if self.ready:self.send(cmd='video_stop')
             process.closeWriteChannel()
             QTimer.singleShot(2500,lambda:process.kill() if process.state()!=QProcess.NotRunning else None)
 
+    def clear_frame(self):
+        self.pix=None
+        self.image.setPixmap(None)
+        if self.orbit:self.orbit.screen_view.setPixmap(None)
+
     def paint_frame(self):
-        if self.pix:self.image.setPixmap(self.pix.scaled(self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
-    def resizeEvent(self,event):super().resizeEvent(event);self.paint_frame()
+        if self.pix:self.image.setPixmap(self.pix)
+        if self.round_mode:self.orbit.screen_view.setPixmap(self.pix)
+
     def frame_age(self):
+        if self.round_mode:self.orbit.refresh()
         if self.video_token and time.monotonic()-self.video_since>(6 if self.video_starting else 12):
             self.video_failed('视频管道未响应，请重连 SSH' if self.video_starting else '相机首帧超时，请重新打开画面')
             return
-        if self.last_frame and time.monotonic()-self.last_frame>3:self.frame_status.setText('画面已过期 · 最后更新 %.0f 秒前'%(time.monotonic()-self.last_frame))
+        if self.last_frame and time.monotonic()-self.last_frame>3:
+            self.frame_status.setText('画面已过期 · 最后更新 %.0f 秒前'%(time.monotonic()-self.last_frame))
+            if self.pix:
+                self.clear_frame()
     def sync_manual_priority(self):
         if not self.ready:return
         active=self.enable.isChecked() or self.arm_keys.isChecked()
@@ -807,7 +1043,9 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
             if event.type()==QEvent.KeyRelease and key in held:
                 if not event.isAutoRepeat():self.set_held(key,False)
                 return True
-            focus=QApplication.focusWidget()
+            # Use the event recipient for direct checkbox input. Propagated
+            # text-entry events must never be interpreted as motion.
+            focus=obj if obj is self.enable else QApplication.focusWidget()
             allowed=self.arm_keys.isChecked() if key in ARM_MAPPING else self.enable.isChecked()
             if (allowed and self.isActiveWindow()
                     and not isinstance(focus,(QLineEdit,QPlainTextEdit,QSpinBox,QComboBox))):
@@ -861,14 +1099,12 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
         super().changeEvent(e)
         if e.type()==e.Type.ActivationChange and not self.isActiveWindow() and hasattr(self,'drive_timer'):
             self.stop_drive();self.stop_arm()
-    def move_arm(self):
+    def move_arm(self,joint=0,pulse=1500,duration=2000):
         if self.mission_mode:return
         if not self.ready:self.message('请先连接 SSH');return
-        joint = self.joint.value(); pulse = self.pulse.value()
-        if joint == 2:
-            pulse = max(GRIPPER_CLOSE_PULSE, min(GRIPPER_OPEN_PULSE, pulse))
-            self.pulse.setValue(pulse)
-        self.send(cmd='arm_move',id=joint,pulse=pulse,ms=self.duration.value())
+        if joint==2:pulse=max(GRIPPER_CLOSE_PULSE,min(GRIPPER_OPEN_PULSE,pulse))
+        self.send(cmd='arm_move',id=joint,pulse=pulse,ms=duration)
+
     def prepare_boot(self,index):
         if index==0:return
         if self.boot_job and self.boot_job.isRunning():
@@ -906,9 +1142,10 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
     def open_serial(self):
         try:
             import serial
-            self.close_serial();self.serial=serial.Serial(port=None,baudrate=115200,timeout=0,write_timeout=1);self.serial.dtr=False;self.serial.rts=False;self.serial.port=self.com.currentText();self.serial.open();self.message('串口已打开 '+self.serial.port);self.term_mode.setCurrentIndex(1);self.nav.setCurrentRow(4)
+            self.close_serial();self.serial=serial.Serial(port=None,baudrate=115200,timeout=0,write_timeout=1);self.serial.dtr=False;self.serial.rts=False;self.serial.port=self.com.currentText();self.serial.open();self.serial_timer.start();self.message('串口已打开 '+self.serial.port);self.term_mode.setCurrentIndex(1);self.nav.setCurrentRow(4)
         except Exception as e:self.fail(str(e))
     def close_serial(self):
+        self.serial_timer.stop()
         if self.serial:self.serial.close();self.serial=None
     def read_serial(self):
         if self.serial:
@@ -986,14 +1223,70 @@ fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.im
 
 
 if __name__=='__main__':
+    if sys.platform=='win32':
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('QClab.AKAStudio')
     app=QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(HERE/'logo.ico')))
+    app.setStyle('Fusion')
     for font in ('C:/Windows/Fonts/msyh.ttc','C:/Windows/Fonts/msyhbd.ttc'):
         if Path(font).exists():QFontDatabase.addApplicationFont(font)
     app.setFont(QFont('Microsoft YaHei UI',10));window=Window();window.show()
-    if '--smoke-test' in sys.argv:
+    if '--ui-check' in sys.argv:
+        def verify_build():
+            directory=Path(sys.argv[sys.argv.index('--ui-check')+1])
+            directory.mkdir(exist_ok=True,parents=True)
+            # Isolate theme and connection preferences during design checks.
+            window.settings=QSettings(str(directory/'preview.ini'),QSettings.IniFormat)
+            window.resize(1280,800)
+            def capture(name):
+                if window.transition:window.transition.setCurrentTime(175)
+                app.processEvents()
+                pix=window.grab()
+                if window.round_mode:
+                    from PySide6.QtGui import QBitmap
+                    mask=QBitmap(pix.size())
+                    mask.clear()
+                    painter=QPainter(mask)
+                    painter.setBrush(Qt.color1)
+                    painter.setPen(Qt.NoPen)
+                    painter.drawEllipse(mask.rect())
+                    painter.end()
+                    pix.setMask(mask)
+                if not pix.save(str(directory/(name+'.png'))):raise OSError(name)
+            try:
+                window.theme_selector.setCurrentIndex(0)
+                capture('console')
+                window.nav.setCurrentRow(3)
+                window.explorer.modules.setCurrentRow(5)
+                capture('structure')
+                if not window.explorer.view.surface or window.explorer.reference.pixmap().isNull():
+                    raise RuntimeError('Model or reference unavailable')
+                window.explorer.reset()
+                window.explorer.view.phase=3.7
+                capture('pickup')
+                window.nav.setCurrentRow(0)
+                window.set_round(True)
+                window.orbit.fx.setCurrentTime(330)
+                capture('orbit')
+                window.orbit.toggle_theme()
+                window.orbit.toggle_manual()
+                capture('manual')
+                window.set_round(False)
+                capture('light')
+            except Exception as error:
+                (directory/'error.txt').write_text(repr(error),encoding='utf8')
+                window.close()
+                app.exit(1)
+                return
+            window.close()
+            app.quit()
+        QTimer.singleShot(20,verify_build)
+    elif '--smoke-test' in sys.argv:
         def finish_smoke():
-            for i in range(4):window.nav.setCurrentRow(i);app.processEvents()
+            for i in range(5):window.nav.setCurrentRow(i);app.processEvents()
             window.nav.setCurrentRow(0);app.processEvents()
+            if window.transition:window.transition.setCurrentTime(175)
             window.grab().save(str(Path(sys.argv[sys.argv.index('--smoke-test')+1])))
             window.close();app.quit()
         QTimer.singleShot(500,finish_smoke)

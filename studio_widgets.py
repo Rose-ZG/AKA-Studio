@@ -2,6 +2,8 @@
 import math
 import time
 from pathlib import Path
+from PySide6.QtGui import QImageReader, QRadialGradient, QPainterPath
+from PySide6.QtCore import QSize
 
 from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QPolygonF, QFont, QPixmap
@@ -9,66 +11,14 @@ from PySide6.QtWidgets import (QWidget, QPushButton, QHBoxLayout, QVBoxLayout,
                                QLabel, QListWidget, QCheckBox)
 
 THEMES = {
+    '曜石黑': ('#0a0e13','#0e141c','#131b25','#eef5fb','#92a6ba','#46e3ce','#283444'),
+    '极地白': ('#eef2f6','#f9fbfd','#ffffff','#14202f','#536882','#007b72','#d8e0e9'),
     '浅雾': ('#f4f5f9', '#e9ecf3', '#ffffff', '#1b2436', '#68758c', '#0068d9', '#d8e1f0'),
     '深墨': ('#10141e', '#151c29', '#1c2636', '#edf3ff', '#91a1bb', '#6cbaff', '#33435b'),
     '暖沙': ('#f7f3ec', '#ede6da', '#fffdf9', '#302a23', '#756b5e', '#9a5b2e', '#ddd0bf'),
     '蓝灰': ('#edf3f7', '#dfe9ef', '#fafdff', '#1e2b35', '#637683', '#147b9c', '#c7d7df'),
     '金砂': ('#171513', '#211d19', '#2b251e', '#fff3dc', '#bca989', '#d5a64c', '#51422b'),
 }
-
-
-def theme_style(name):
-    bg, side, panel, text, muted, accent, border = THEMES[name]
-    return f'''
-    QMainWindow,QWidget {{background:{bg};color:{text};font-family:"Microsoft YaHei UI";font-size:13px;}}
-    QLabel {{background:transparent;}} #sidebar {{background:{side};border-right:1px solid {border};}}
-    #cameraSurface {{background:{panel};color:{muted};border:1px solid {border};border-radius:16px;font-size:18px;}}
-    #brand {{font-size:22px;font-weight:700;}} #heading {{font-size:27px;font-weight:650;}}
-    #muted {{color:{muted};}} QListWidget {{background:transparent;border:0;outline:0;}}
-    QListWidget::item {{padding:13px 10px;margin:3px 0;border-radius:10px;}}
-    QListWidget::item:selected {{background:{panel};color:{accent};border:1px solid {border};}}
-    QGroupBox {{background:{panel};border:1px solid {border};border-radius:16px;margin-top:18px;padding:18px 14px 12px;}}
-    QGroupBox::title {{subcontrol-origin:margin;left:16px;padding:0 6px;color:{muted};}}
-    QPushButton {{background:{panel};border:1px solid {border};border-radius:11px;padding:10px 16px;}}
-    QPushButton:hover {{border-color:{accent};}} QPushButton:pressed {{background:{side};}}
-    QPushButton:disabled {{color:{muted};}} #primary {{background:{accent};color:{bg};font-weight:650;}}
-    #stop {{color:#ef7777;border-color:#8c4048;}}
-    QLineEdit,QComboBox,QSpinBox {{background:{panel};color:{text};border:1px solid {border};border-radius:9px;padding:9px;min-height:22px;selection-background-color:{accent};}}
-    QComboBox {{padding-right:32px;}} QComboBox::drop-down {{width:26px;border:0;border-left:1px solid {border};}}
-    QComboBox QAbstractItemView {{background:{panel};color:{text};selection-background-color:{side};padding:6px;border:1px solid {border};}}
-    QCheckBox {{spacing:9px;padding:5px 0;background:transparent;}}
-    QCheckBox::indicator {{width:19px;height:19px;border-radius:6px;border:1px solid {border};background:{panel};}}
-    QCheckBox::indicator:checked {{background:{accent};border:4px solid {panel};}}
-    QPlainTextEdit {{background:{side};color:{text};border:1px solid {border};border-radius:12px;font-family:Consolas;font-size:12px;}}
-    QScrollBar:vertical {{width:7px;background:transparent;}} QScrollBar::handle:vertical {{background:{border};border-radius:3px;min-height:24px;}}
-    QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;}}
-    '''
-
-
-class GlassKey(QPushButton):
-    def __init__(self, key, caption, parent=None):
-        super().__init__(parent)
-        self.key, self.caption = key, caption
-        self.material = '浅雾'
-        self.setMinimumSize(85, 65)
-        self.setFocusPolicy(Qt.NoFocus)
-        self.setToolTip('按住 '+key+' · '+caption+'；松开停止')
-
-    def paintEvent(self, event):
-        p = QPainter(self);p.setRenderHint(QPainter.Antialiasing)
-        bg, side, panel, text, muted, accent, border = THEMES[self.material]
-        area = QRectF(2, 2, self.width()-4, self.height()-6)
-        p.setPen(Qt.NoPen);p.setBrush(QColor(0, 0, 0, 35));p.drawRoundedRect(area.translated(0, 3), 13, 13)
-        gradient = QLinearGradient(area.topLeft(), area.bottomRight())
-        gradient.setColorAt(0, QColor(panel).lighter(115))
-        gradient.setColorAt(1, QColor(accent if self.isDown() else side))
-        p.setBrush(gradient);p.setPen(QPen(QColor(accent if self.isDown() else border), 1))
-        p.drawRoundedRect(area, 13, 13)
-        p.setPen(QPen(QColor(255, 255, 255, 65), 1));p.drawLine(area.topLeft()+QPointF(12, 1), area.topRight()-QPointF(12, -1))
-        p.setPen(QColor(text));p.setFont(QFont('Segoe UI', 19, QFont.DemiBold))
-        p.drawText(QRectF(0, 8, self.width(), 28), Qt.AlignCenter, self.key)
-        p.setPen(QColor(muted));p.setFont(QFont('Microsoft YaHei UI', 9))
-        p.drawText(QRectF(0, 39, self.width(), 20), Qt.AlignCenter, self.caption)
 
 
 PARTS = [
@@ -83,131 +33,442 @@ PARTS = [
 ]
 
 
-class RobotView(QWidget):
-    selected = Signal(int)
-    def __init__(self):
-        super().__init__();self.setMinimumSize(460, 350)
-        self.yaw = -.65;self.pitch = -.30;self.zoom = 1.0
-        self.exploded = False;self.animate = True;self.auto_rotate = False
-        self.part = 0;self.material = '深墨';self.hit_faces = [];self.drag_start = None
-        self.last = time.monotonic();self.phase = 0
-        self.timer = QTimer(self);self.timer.setInterval(25);self.timer.timeout.connect(self.tick);self.timer.start()
 
-    def tick(self):
-        now = time.monotonic();dt = min(.1, now-self.last);self.last = now
-        if not self.isVisible():return
-        if self.animate:self.phase += dt
-        if self.auto_rotate:self.yaw += dt*.18
+def stage(p,rect,light):
+    p.save()
+    path=QPainterPath()
+    path.addRoundedRect(rect,14,14)
+    p.setClipPath(path)
+    mid=rect.center()
+    grad=QRadialGradient(mid,rect.width()*.64)
+    grad.setColorAt(0,QColor('#f9fcff' if light else '#476172'))
+    grad.setColorAt(1,QColor('#dbe6ef' if light else '#101b25'))
+    p.fillRect(rect,grad)
+    p.setPen(QPen(QColor(75,140,160,39),1))
+    for x in range(0,int(rect.width()),28):
+        for y in range(0,int(rect.height()),28):p.drawPoint(x,y)
+    for r in (0.35,.41,.485):
+        p.drawEllipse(mid,rect.height()*r,rect.height()*r)
+    p.restore()
+
+
+class RobotView(QWidget):
+    selected=Signal(int)
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(330,305)
+        self.yaw=-.77
+        self.pitch=.30
+        self.zoom=1.
+        self.part=-1
+        self.material='深墨'
+        self.animate=self.auto_rotate=self.exploded=False
+        self.phase=self.spread=0.
+        self.drag_start=None
+        self.surface=None
+        self.failed=False
+        self.timer=QTimer(self,interval=33)
+        self.timer.timeout.connect(self.tick)
+        self.finish=QTimer(self,interval=120,singleShot=True)
+        self.finish.timeout.connect(self.update)
+        self.last=time.monotonic()
+        self.setCursor(Qt.OpenHandCursor)
+
+    def configure(self,attr,on):
+        setattr(self,attr,on)
+        self.sync()
         self.update()
 
-    def box(self, meshes, center, size, color, part, rotate=0):
-        vertices=[];c,s=math.cos(rotate),math.sin(rotate)
-        for x,y,z in [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]:
-            x,y,z=x*size[0]/2,y*size[1]/2,z*size[2]/2
-            vertices.append((center[0]+x*c+z*s,center[1]+y,center[2]-x*s+z*c))
-        for face in [(0,1,2,3),(4,5,6,7),(0,1,5,4),(1,2,6,5),(2,3,7,6),(3,0,4,7)]:
-            meshes.append(([vertices[i] for i in face], color, part))
+    def sync(self):
+        active=self.isVisible() and not self.failed and (
+            self.animate or self.auto_rotate or self.spread!=float(self.exploded))
+        if active and not self.timer.isActive():
+            self.last=time.monotonic()
+            self.timer.start()
+        elif not active:self.timer.stop()
 
-    def scene(self):
-        m=[];explode=30 if self.exploded else 0
-        self.box(m,(0,0,20),(175,118,9),'#242d3b',1)
-        self.box(m,(0,0,49+explode),(175,118,7),'#354054',0)
-        self.box(m,(0,0,33),(85,60,20),'#161c29',2)
-        self.box(m,(-35,-18,59+explode),(48,35,7),'#3b756d',0)
-        self.box(m,(-35,-18,66+explode),(23,22,6),'#a2acb9',0)
-        self.box(m,(48,24,58+explode),(35,34,6),'#b13947',1)
-        self.box(m,(48,24,63+explode),(14,16,5),'#151b26',1)
-        self.box(m,(-45,33,58+explode),(43,20,7),'#356899',2)
-        self.box(m,(-45,33,65+explode),(12,14,8),'#d4a547',2)
-        self.box(m,(43,-28,58+explode),(28,23,6),'#759198',6)
-        self.box(m,(-70,-45,85+explode),(3,3,63),'#d8b56c',7)
-        self.box(m,(-77,0,66+explode),(15,25,16),'#101923',7)
-        for x in (-57,57):
-            for y in (-74,74):
-                # A cylindrical tire with independently oriented roller blocks.
-                n=12;verts=[]
-                for side in (-1,1):
-                    for i in range(n):
-                        a=i*math.tau/n;verts.append((x+25*math.cos(a),y+side*12,25+25*math.sin(a)))
-                for i in range(n):m.append(([verts[i],verts[(i+1)%n],verts[(i+1)%n+n],verts[i+n]],'#171e29',1))
-                for side in (0,1):m.append(([verts[side*n+i] for i in range(n)],'#92d93b',1))
-                for i in range(8):
-                    a=i*math.tau/8
-                    self.box(m,(x+23*math.cos(a),y,25+23*math.sin(a)),(8,25,8),'#e7eedf' if i%2 else '#212936',1,-a)
-        base=(27,0,63+explode)
-        self.box(m,base,(44,48,14),'#202a3c',3)
-        a=(math.sin(self.phase*.7)*.15+.20) if self.animate else .20
-        b=-.40+(math.sin(self.phase*.7+.8)*.10 if self.animate else 0)
-        p1=(base[0]+math.sin(a)*92,0,base[2]+math.cos(a)*92+16)
-        self.box(m,((base[0]+p1[0])/2,0,(base[2]+p1[2])/2),(18,25,98),'#344257',3,a)
-        self.box(m,p1,(30,33,22),'#1c2636',4)
-        p2=(p1[0]+math.sin(a+b)*72,0,p1[2]+math.cos(a+b)*72)
-        self.box(m,((p1[0]+p2[0])/2,0,(p1[2]+p2[2])/2),(16,24,72),'#3c4960',4,a+b)
-        opening=12+(math.sin(self.phase)*5 if self.animate else 0)
-        self.box(m,p2,(24,35,15),'#192638',5)
-        for sign in (-1,1):
-            self.box(m,(p2[0],sign*opening,p2[2]+21),(10,7,39),'#576883',5,sign*.12)
-        return m
+    def showEvent(self,e):self.sync()
+    def hideEvent(self,e):
+        self.timer.stop()
+        self.finish.stop()
+        self.drag_start=None
 
-    def project(self,v):
-        x,y,z=v;z-=115
-        c,s=math.cos(self.yaw),math.sin(self.yaw)
-        x,y=x*c-y*s,x*s+y*c
-        c,s=math.cos(self.pitch),math.sin(self.pitch)
-        y,z=y*c-z*s,y*s+z*c
-        factor=min(self.width()/400,self.height()/330)*self.zoom*600/(600+y)
-        return QPointF(self.width()/2+x*factor,self.height()*.53-z*factor),y
+    def tick(self):
+        now=time.monotonic()
+        dt=min(.08,now-self.last)
+        self.last=now
+        if self.animate:self.phase=(self.phase+dt)%8
+        if self.auto_rotate and self.drag_start is None:self.yaw+=dt*.46
+        step=dt*3
+        self.spread+=max(-step,min(step,float(self.exploded)-self.spread))
+        if abs(float(self.exploded)-self.spread)<.001:self.spread=float(self.exploded)
+        self.sync()
+        self.update()
 
-    def paintEvent(self,event):
-        p=QPainter(self);p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(),QColor('#0d1423'))
-        p.setPen(QPen(QColor('#24304a'),1))
-        for x in range(-220,221,25):
-            p.drawLine(self.project((x,-220,0))[0],self.project((x,220,0))[0])
-            p.drawLine(self.project((-220,x,0))[0],self.project((220,x,0))[0])
-        faces=[]
-        for vertices,color,part in self.scene():
-            projected=[self.project(v) for v in vertices]
-            faces.append((sum(d for _,d in projected)/len(projected),QPolygonF([v for v,_ in projected]),color,part))
-        faces.sort(key=lambda f:f[0],reverse=True);self.hit_faces=[]
-        for depth,poly,color,part in faces:
-            shade=QColor(color).lighter(110 if part==self.part else 92)
-            p.setBrush(shade);p.setPen(QPen(QColor('#7cceff') if part==self.part else QColor('#4d6177'),.7))
-            p.drawPolygon(poly);self.hit_faces.append((poly,part))
-        p.setPen(QColor('#91adc7'));p.setFont(QFont('Microsoft YaHei UI',9))
-        p.drawText(18,27,'AKA—00  /  MODULE EXPLORER')
-        p.drawText(18,self.height()-16,'拖动旋转 · 滚轮缩放 · 点击部件查看功能  /  结构示意，非尺寸复刻或实车遥测')
+    def paintEvent(self,e):
+        if not self.surface and not self.failed:
+            try:
+                from rover import Surface
+                self.surface=Surface()
+            except (OSError,ImportError,AttributeError):
+                self.failed=True
+                self.sync()
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        area=QRectF(self.rect())
+        light=QColor(THEMES[self.material][0]).lightness()>128
+        stage(p,area,light)
+        if self.surface:
+            moving=self.timer.isActive() or self.finish.isActive() or self.drag_start
+            ratio=min(.92 if moving else 2.,(820 if moving else 1720)/max(self.width(),self.height()))
+            w,h=max(1,int(self.width()*ratio)),max(1,int(self.height()*ratio))
+            pose,grip=.425,-1.
+            if self.animate or self.phase:
+                # Forward and reverse the same pickup path, pausing to grip.
+                t=min(self.phase,8-self.phase)
+                def ease(x):
+                    u=max(0.,min(1.,x))
+                    return u*u*(3-2*u)
+                pose=.425+.575*ease(t/1.5)-.675*ease((t-2.2)/1.55)
+                if self.spread==0:grip=ease((t-1.5)/.7)
+            frame=self.surface.render(w,h,self.yaw,self.pitch,self.zoom,
+                pose,self.spread,self.part,grip)
+            p.drawImage(area,frame)
+        else:
+            pic=QPixmap(str(Path(__file__).parent/'assets/robot/rover.png'))
+            pic=pic.scaled(self.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation)
+            p.drawPixmap((self.width()-pic.width())//2,(self.height()-pic.height())//2,pic)
+        p.setPen(QColor('#223842' if light else '#c5e2f2'))
+        p.drawText(18,27,'AKA-00   /   3D' if self.surface else 'AKA-00   /   静态预览')
+        p.end()
 
-    def mousePressEvent(self,event):self.drag_start=event.position();self.previous=event.position()
-    def mouseMoveEvent(self,event):
+    def mousePressEvent(self,e):
+        if e.button()!=Qt.LeftButton:return
+        self.drag_start=self.previous=e.position()
+        self.setCursor(Qt.ClosedHandCursor)
+
+    def mouseMoveEvent(self,e):
         if self.drag_start is None:return
-        delta=event.position()-self.previous;self.previous=event.position()
-        self.yaw+=delta.x()*.009;self.pitch=max(-1.1,min(.9,self.pitch+delta.y()*.009));self.update()
-    def mouseReleaseEvent(self,event):
-        if self.drag_start is not None and (event.position()-self.drag_start).manhattanLength()<5:
-            for poly,part in reversed(self.hit_faces):
-                if poly.containsPoint(event.position(),Qt.OddEvenFill):self.part=part;self.selected.emit(part);break
-        self.drag_start=None;self.update()
-    def wheelEvent(self,event):self.zoom=max(.5,min(2.5,self.zoom*(1.1 if event.angleDelta().y()>0 else .9)));self.update()
+        delta=e.position()-self.previous
+        self.previous=e.position()
+        self.yaw-=delta.x()*.009
+        self.pitch=max(-1.4,min(1.45,self.pitch+delta.y()*.008))
+        self.update()
+
+    def mouseReleaseEvent(self,e):
+        if self.surface and self.surface.shape and self.drag_start is not None and (e.position()-self.drag_start).manhattanLength()<5:
+            w,h=self.surface.shape
+            x=int(e.position().x()*w/self.width())
+            y=int(e.position().y()*h/self.height())
+            if 0<=x<w and 0<=y<h:self.selected.emit(self.surface.hits[x+y*w]-1 if self.surface.hits[x+y*w]<=len(PARTS) else -1)
+        self.drag_start=None
+        self.setCursor(Qt.OpenHandCursor)
+        self.update()
+
+    def wheelEvent(self,e):
+        self.zoom=max(.5,min(2.5,self.zoom*1.12**(e.angleDelta().y()/120)))
+        self.finish.start()
+        self.update()
+        e.accept()
 
 
 class RobotExplorer(QWidget):
     def __init__(self):
-        super().__init__();self.asset_dir=Path(__file__).parent/'assets'/'robot';row=QHBoxLayout(self);self.view=RobotView();row.addWidget(self.view,1)
-        panel=QVBoxLayout();panel.setSpacing(16);row.addLayout(panel)
-        title=QLabel('认识你的机器人');title.setStyleSheet('font-size:20px;font-weight:650;');panel.addWidget(title)
-        self.modules=QListWidget();self.modules.setFixedWidth(230);self.modules.addItems([part[0] for part in PARTS]);panel.addWidget(self.modules,1)
-        self.detail_title=QLabel('部件详情');self.detail_title.setStyleSheet('font-size:16px;font-weight:650;');panel.addWidget(self.detail_title)
-        self.description=QLabel();self.description.setWordWrap(True);self.description.setMaximumWidth(230);self.description.setMinimumHeight(100);panel.addWidget(self.description)
-        self.reference=QLabel('暂无实拍参考');self.reference.setWordWrap(True);self.reference.setMaximumWidth(230);self.reference.setMinimumHeight(130);panel.addWidget(self.reference)
-        for caption,attribute in [('关节演示动画','animate'),('自动环绕','auto_rotate'),('展开结构层','exploded')]:
-            check=QCheckBox(caption);check.setChecked(getattr(self.view,attribute))
-            check.toggled.connect(lambda value,attr=attribute:setattr(self.view,attr,value));panel.addWidget(check)
-        reset=QPushButton('恢复视角');reset.clicked.connect(self.reset);panel.addWidget(reset)
-        self.modules.currentRowChanged.connect(self.choose);self.view.selected.connect(self.modules.setCurrentRow);self.modules.setCurrentRow(0)
+        super().__init__()
+        self.asset_dir=Path(__file__).parent/'assets'/'robot'
+        row=QHBoxLayout(self)
+        row.setContentsMargins(0,0,0,0)
+        left=QVBoxLayout()
+        row.addLayout(left,1)
+        self.view=RobotView()
+        left.addWidget(self.view,1)
+        tools=QHBoxLayout()
+        left.addLayout(tools)
+        self.checks=[]
+        for caption,attr in [('捡球演示','animate'),('环绕','auto_rotate'),('拆解','exploded')]:
+            check=QCheckBox(caption)
+            check.toggled.connect(lambda on,key=attr:self.view.configure(key,on))
+            tools.addWidget(check)
+            self.checks.append(check)
+        tools.addStretch()
+        reset=QPushButton('恢复视角')
+        reset.clicked.connect(self.reset)
+        tools.addWidget(reset)
+        note=QLabel('拖动旋转   /   滚轮缩放   /   点击部件查看实拍 · 按实车照片估模，不控制实车')
+        note.setWordWrap(True)
+        note.setObjectName('muted')
+        left.addWidget(note)
+        info=QWidget()
+        info.setObjectName('card')
+        info.setFixedWidth(254)
+        panel=QVBoxLayout(info)
+        panel.setContentsMargins(15,14,15,14)
+        row.addWidget(info)
+        title=QLabel('部件索引    /    08')
+        title.setObjectName('section')
+        panel.addWidget(title)
+        self.modules=QListWidget()
+        self.modules.setObjectName('parts')
+        self.modules.addItems([f'{i+1:02}     '+part[0] for i,part in enumerate(PARTS)])
+        panel.addWidget(self.modules,1)
+        self.detail_title=QLabel()
+        self.detail_title.setObjectName('section')
+        panel.addWidget(self.detail_title)
+        self.description=QLabel()
+        self.description.setWordWrap(True)
+        self.description.setMinimumHeight(76)
+        panel.addWidget(self.description)
+        self.reference=QLabel()
+        self.reference.setAlignment(Qt.AlignCenter)
+        self.reference.setFixedSize(222,134)
+        panel.addWidget(self.reference)
+        self.modules.currentRowChanged.connect(self.choose)
+        self.view.selected.connect(self.modules.setCurrentRow)
+        self.cache={}
+        self.choose(-1)
 
     def choose(self,index):
-        if index<0:return
-        self.view.part=index;self.detail_title.setText(PARTS[index][0]);self.description.setText(PARTS[index][1]);self.reference.setText('实拍参考：'+PARTS[index][2]);self.reference.setPixmap(QPixmap(str(self.asset_dir / PARTS[index][2])).scaled(230,130,Qt.KeepAspectRatio,Qt.SmoothTransformation));self.view.update()
+        self.view.part=index
+        self.view.update()
+        if index<0:
+            self.detail_title.setText('AKA-00  /  整车')
+            self.description.setText('四轮麦克纳姆底盘 · 三路总线舵机\n选择部件可在模型上高亮定位，查看实拍与功能。')
+            self.reference.clear()
+            self.reference.hide()
+            return
+        title,desc,name=PARTS[index]
+        self.detail_title.setText(title)
+        self.description.setText(desc)
+        if name not in self.cache:
+            reader=QImageReader(str(self.asset_dir/name))
+            reader.setAutoTransform(True)
+            reader.setScaledSize(reader.size().scaled(340,340,Qt.KeepAspectRatio))
+            self.cache[name]=QPixmap.fromImage(reader.read()).scaled(self.reference.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation)
+        self.reference.show()
+        self.reference.setPixmap(self.cache[name])
 
-    def reset(self):self.view.yaw=-.65;self.view.pitch=-.30;self.view.zoom=1;self.view.update()
+    def reset(self):
+        for c in self.checks:c.setChecked(False)
+        self.modules.setCurrentRow(-1)
+        self.view.yaw=-.77
+        self.view.pitch=.30
+        self.view.zoom=1.
+        self.view.phase=0.
+        self.view.update()
+
+from PySide6.QtCore import QVariantAnimation, QEasingCurve
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QSizePolicy
+
+def theme_style(name):
+    bg,side,panel,text,muted,accent,line=THEMES[name]
+    dark=QColor(bg).lightness()<128
+    tint='#183537' if dark else '#def5f1'
+    if name not in ('曜石黑','极地白'):tint=bg
+    ui=(Path(__file__).resolve().parent/"assets/ui").as_posix()
+    mode="dark" if dark else "light"
+    red='#ff8188' if dark else '#be3546'
+    return f"""
+    QWidget {{color:{text};font-family:"Microsoft YaHei UI";font-size:13px;}}
+    QMainWindow,#shell,#body,QScrollArea,QStackedWidget {{background:{bg};border:0;}}
+    #sidebar {{background:{side};border-right:1px solid {line};}}
+    #card {{background:{panel};border:1px solid {line};border-radius:14px;}}
+    QLabel,QCheckBox {{background:transparent;}}
+    #brand {{font: bold 19px 'Segoe UI';}}
+    #heading {{font-size:24px;font-weight:700;}}
+    #section {{font-size:15px;font-weight:650;}}
+    #muted {{color:{muted};font-size:12px;}}
+    #code {{color:{accent};font:bold 12px 'Consolas';letter-spacing:1px;}}
+    #divider {{background:{line};}}
+    #notice {{background:{side};border-radius:7px;color:{muted};font-size:12px;padding:7px;}}
+    QListWidget {{background:transparent;border:0;outline:0;}}
+    QListWidget#networks {{background:{panel};border:1px solid {line};border-radius:12px;padding:6px;}}
+    QListWidget::item {{padding:9px 9px;margin:2px 0;border-radius:7px;color:{muted};}}
+    QListWidget#nav::item {{padding:12px 10px;margin:3px 0;}}
+    QListWidget#parts::item {{padding:6px 9px;margin:1px 0;}}
+    QListWidget::item:hover {{background:{line};color:{text};}}
+    QListWidget::item:selected {{background:{tint};color:{accent};font-weight:600;}}
+    QGroupBox {{background:{panel};border:1px solid {line};border-radius:12px;margin-top:14px;padding:17px 14px 12px;}}
+    QGroupBox::title {{subcontrol-origin:margin;left:16px;padding:0 6px;color:{accent};}}
+    QPushButton {{background:{panel};border:1px solid {line};border-radius:8px;padding:7px 12px;min-height:17px;}}
+    QPushButton:hover {{border-color:{accent};color:{accent};}}
+    QPushButton:focus,QLineEdit:focus,QSpinBox:focus,QComboBox:focus {{border-color:{accent};}}
+    QPushButton:pressed {{background:{tint};}}
+    QPushButton#primary {{background:{accent};border-color:{accent};color:{bg};font-weight:650;}}
+    QPushButton#primary:hover {{background:{QColor(accent).lighter(112).name()};}}
+    QPushButton#primary:pressed {{background:{QColor(accent).darker(116).name()};}}
+    QPushButton#stop {{color:{red};border-color:{red};}}
+    QPushButton#stop:hover {{background:{red};color:{bg};}}
+    QPushButton:disabled,QPushButton#stop:disabled,QPushButton#primary:disabled {{background:{side};color:{muted};border-color:{line};}}
+    QLineEdit,QSpinBox,QComboBox {{background:{side};border:1px solid {line};border-radius:7px;padding:6px 9px;min-height:18px;selection-background-color:{accent};selection-color:{bg};}}
+    QComboBox {{padding-right:21px;}} QComboBox::drop-down {{width:24px;border:none;}}
+    QComboBox::down-arrow,QSpinBox::down-arrow {{image:url("{ui}/down-{mode}.png");width:12px;height:12px;}}
+    QSpinBox::up-arrow {{image:url("{ui}/up-{mode}.png");width:12px;height:12px;}}
+    QSpinBox::up-button,QSpinBox::down-button {{width:18px;border:0;background:transparent;}}
+    QComboBox QAbstractItemView {{background:{panel};color:{text};selection-background-color:{line};padding:5px;border:1px solid {line};}}
+    QCheckBox {{spacing:7px;padding:3px 0;}}
+    QCheckBox::indicator {{width:14px;height:14px;border-radius:5px;background:{bg};border:1px solid {muted};}}
+    QCheckBox::indicator:checked {{image:url("{ui}/tick-{mode}.png");background:{accent};border:1px solid {accent};}}
+    QPlainTextEdit {{background:{side};color:{text};border:1px solid {line};border-radius:9px;padding:7px;font:13px 'Consolas';}}
+    QPlainTextEdit#log {{background:{panel};color:{muted};padding:0;border:0;}}
+    QScrollBar:vertical {{width:8px;background:transparent;}}
+    QScrollBar::handle:vertical {{background:{line};min-height:24px;border-radius:3px;}}
+    QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;}}
+    #orbit QPushButton {{padding:2px 3px;min-height:12px;font-size:12px;}}
+    #orbit #brand {{letter-spacing:1px;}}
+    #orbit #muted {{font-size:12px;}}
+    QToolTip {{background:{panel};color:{text};border:1px solid {line};padding:5px;}}
+    """
+
+def ink(p,color,size,bold=False,family='Microsoft YaHei UI'):
+    font=QFont(family)
+    font.setPixelSize(size)
+    font.setBold(bold)
+    p.setFont(font)
+    p.setPen(QColor(color))
+
+def icon(index,color):
+    pix=QPixmap(48,48)
+    pix.fill(Qt.transparent)
+    p=QPainter(pix)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(2,2)
+    p.setPen(QPen(QColor(color),1.7,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+    def path(*v):p.drawPolyline(QPolygonF([QPointF(*a) for a in v]))
+    if index==0:
+        for x in (3,14):
+            for y in (3,14):p.drawRoundedRect(QRectF(x,y,7,7),1.4,1.4)
+    elif index==1:
+        p.drawRoundedRect(QRectF(3,4,18,13),2,2)
+        path((8,21),(16,21));path((12,17),(12,21));path((7,9),(11,9))
+    elif index==2:
+        for r in (5,10,15):p.drawArc(QRectF(12-r,20-r,r*2,r*2),48*16,84*16)
+        p.drawPoint(12,20)
+    elif index==3:
+        path((12,2),(21,7),(21,17),(12,22),(3,17),(3,7),(12,2))
+        path((3,7),(12,12),(21,7));path((12,12),(12,22))
+    elif index==4:
+        p.drawRoundedRect(QRectF(2,4,20,16),2,2)
+        path((6,9),(9,12),(6,15));path((12,15),(17,15))
+    elif index==5:
+        p.drawEllipse(QRectF(3,3,18,18));p.drawEllipse(QRectF(8,8,8,8))
+    else:
+        p.setPen(Qt.NoPen);p.setBrush(QColor(color))
+        p.drawPolygon(QPolygonF([QPointF(x,y) for x,y in ((0,21),(10,3),(15,3),(5,21))]))
+        p.drawPolygon(QPolygonF([QPointF(x,y) for x,y in ((9,21),(15,10),(22,21),(17,21),(15,18),(14,21))]))
+    p.end()
+    pix.setDevicePixelRatio(2)
+    return QIcon(pix)
+
+class GlassKey(QPushButton):
+    def __init__(self,key,caption,parent=None):
+        super().__init__(parent)
+        self.key,self.caption=key,caption
+        self.material='曜石黑'
+        self.setMinimumSize(62,42)
+        self.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAccessibleName(key+' '+caption)
+        self.setToolTip('按住 '+key+' · '+caption+'，松开停止')
+        self.hover=0.
+        self.fx=QVariantAnimation(self,duration=125)
+        self.fx.valueChanged.connect(self.highlight)
+
+    def highlight(self,v):
+        self.hover=v
+        self.update()
+
+    def event(self,e):
+        if e.type() in (e.Type.Enter,e.Type.Leave) and hasattr(self,'fx'):
+            self.fx.stop()
+            self.fx.setStartValue(self.hover)
+            self.fx.setEndValue(1. if e.type()==e.Type.Enter else 0.)
+            self.fx.start()
+        return super().event(e)
+
+    def paintEvent(self,e):
+        bg,side,panel,text,muted,accent,line=THEMES[self.material]
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        box=QRectF(self.rect()).adjusted(1,1, -1,-2)
+        down=self.isDown()
+        if down:box.translate(0,1)
+        p.setPen(QPen(QColor(accent if down else line),1))
+        p.setBrush(QColor(accent if down else side))
+        p.drawRoundedRect(box,8,8)
+        if self.hover:
+            p.setOpacity(.16*self.hover)
+            p.fillRect(box.adjusted(3,3,-3,-3),QColor(accent))
+            p.setOpacity(1)
+        if box.width()>77:
+            ink(p,bg if down else text,19,True,'Segoe UI')
+            p.drawText(box.adjusted(0,0,-34,0),Qt.AlignCenter,self.key)
+            ink(p,bg if down else muted,12)
+            p.drawText(box.adjusted(24,0,0,0),Qt.AlignCenter,self.caption)
+        else:
+            ink(p,bg if down else text,16,True,'Segoe UI')
+            p.drawText(box.adjusted(0,0,0,-14),Qt.AlignCenter,self.key)
+            ink(p,bg if down else muted,10)
+            p.drawText(box.adjusted(0,19,0,0),Qt.AlignCenter,self.caption)
+        p.end()
+
+class Monitor(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.material='曜石黑'
+        self.frame=None
+        self.cover=None
+        self.setMinimumSize(292,188)
+        self.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
+
+    def setPixmap(self,pix):
+        self.frame=pix
+        self.update()
+
+    def paintEvent(self,e):
+        p=QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing|QPainter.SmoothPixmapTransform)
+        area=QRectF(self.rect())
+        if self.frame and not self.frame.isNull():
+            p.fillRect(area,QColor('#070a0e'))
+            r=self.frame.size().scaled(self.size(),Qt.KeepAspectRatio)
+            dst=QRectF(0,0,r.width(),r.height())
+            dst.moveCenter(area.center())
+            p.drawPixmap(dst,self.frame,QRectF(self.frame.rect()))
+            return
+        bg,_,_,text,muted,accent,_=THEMES[self.material]
+        light=QColor(bg).lightness()>128
+        stage(p,area,light)
+        w,h=self.width(),self.height()
+        c=QColor('#39505c' if light else '#bdd3df')
+        p.setPen(QPen(c,1.4))
+        for i in (1,-1):
+            for j in (1,-1):
+                origin=area.center()+QPointF(i*(w/2-14),j*(h/2-14))
+                p.drawLine(origin,origin-QPointF(i*13,0))
+                p.drawLine(origin,origin-QPointF(0,j*13))
+        if self.cover is None:self.cover=QPixmap(str(Path(__file__).parent/'assets/robot/rover.png'))
+        scale=min(w/self.cover.width(),h/self.cover.height())*.98 if self.cover.width() else 1.
+        dst=QRectF(0,0,self.cover.width()*scale,self.cover.height()*scale)
+        dst.moveCenter(area.center())
+        shadow=QRectF(w*.5-dst.width()*.37,h*.5+dst.height()*.30,dst.width()*.54,dst.height()*.14)
+        p.save()
+        p.translate(shadow.center())
+        p.scale(1,shadow.height()/shadow.width())
+        g=QRadialGradient(QPointF(0,0),shadow.width()/2)
+        g.setColorAt(0,QColor(0,10,20,105))
+        g.setColorAt(1,QColor(0,0,0,0))
+        p.setBrush(g)
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QPointF(0,0),shadow.width()/2,shadow.width()/2)
+        p.restore()
+        p.drawPixmap(dst,self.cover,QRectF(self.cover.rect()))
+        ink(p,c,12,True,'Consolas')
+        p.drawText(28,36,'AKA–00')
+        ink(p,c,11,False,'Consolas')
+        p.drawText(28,52,'SG2002')
+        if w>365:
+            ink(p,c,12)
+            p.drawText(QRectF(w-147,h-44,120,20),Qt.AlignRight,'模型预览  /  无视频')
+        p.end()

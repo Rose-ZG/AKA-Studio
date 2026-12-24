@@ -169,4 +169,18 @@ class LatestControl(unittest.TestCase):
         self.assertTrue(any(b'P1500T0080!' in x for x in writes))
 
 
+    def test_rejected_combined_stop_attempts_both_wheels(self):
+        agent=load_agent()
+        agent.motor=123
+        commands=[]
+        def command(cmd,payload):
+            commands.append(payload)
+            if payload!=b'\x01':
+                raise agent.MotorRejected(cmd,bytes.fromhex('aa558102110193'))
+        agent.motor_cmd=command
+        with self.assertRaisesRegex(RuntimeError,'停车未获全部确认'):
+            agent.stop()
+        self.assertEqual(commands,[b'\x02',b'\x00',b'\x01'])
+
+
 if __name__=='__main__':unittest.main()

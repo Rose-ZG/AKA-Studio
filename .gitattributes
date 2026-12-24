@@ -11,3 +11,8 @@
 aka-infer-worker binary
 *.png binary
 *.ico binary
+*.wasm binary
+*.dll binary
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf

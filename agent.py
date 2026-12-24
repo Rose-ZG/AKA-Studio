@@ -127,7 +127,7 @@ class LiveControl:
             return
         with uart_lock:
             if target == (0, 0):
-                if motor is not None:motor_cmd(17, bytes([2]))
+                if motor is not None:stop()
                 drive_at = 0
             else:
                 if motor is None:
@@ -139,7 +139,7 @@ class LiveControl:
                 for i in (0, 1):
                     latest = self.snapshot()
                     if not enabled or (latest['left'], latest['right']) != target:
-                        motor_cmd(17, bytes([2])); self.last_drive = (0, 0)
+                        stop(); self.last_drive = (0, 0)
                         return
                     motor_cmd(16, struct.pack('>Bh', i, target[i]))
                 drive_at = time.monotonic()
@@ -160,6 +160,19 @@ class LiveControl:
                     self.drive_faulted = True
                     self.intent.update(left=0, right=0)
             self.closed.wait(.025)
+
+    @staticmethod
+    def shoulder_status(fd):
+        termios.tcflush(fd,termios.TCIFLUSH)
+        os.write(fd,b'#000PRTV!')
+        buf=bytearray()
+        end=time.monotonic()+.18
+        while time.monotonic()<end:
+            if select.select([fd],[],[],.01)[0]:
+                buf.extend(os.read(fd,256))
+                match=re.search(rb'#000@?(T[0-9]{3}V[0-9]{3})!',buf)
+                if match:return match[1].decode()
+        return '无状态回包'
 
     @staticmethod
     def position(fd, joint):
@@ -310,6 +323,14 @@ def configure_pinmux(offsets, function):
             subprocess.check_call(['devmem', address, '32', hex((old & ~7) | function)])
 
 
+class MotorRejected(RuntimeError):
+    def __init__(self, command, reply):
+        self.command = command
+        self.reason = reply[5] if reply[:5] == bytes((170,85,129,2,command)) else None
+        message = '控制器拒绝当前状态下的指令' if self.reason==1 else '控制器拒绝指令'
+        super().__init__(f'{message} 0x{command:02x} · 回包 {reply.hex()}')
+
+
 def motor_cmd(c, payload=b''):
     termios.tcflush(motor, termios.TCIFLUSH)
     frame = bytes([170, 85, c, len(payload)]) + payload
@@ -332,14 +353,24 @@ def motor_cmd(c, payload=b''):
             raise RuntimeError('Motor returned an invalid status frame')
         return bytes(data[4:-1])
     if data[2] != 128 or data[4:-1] != bytes([c]):
-        raise RuntimeError('Motor rejected command: ' + data.hex())
+        raise MotorRejected(c,data)
 
 
 def stop():
     global armed
     if motor is not None:
         try:
-            motor_cmd(17, bytes([2]))
+            try:
+                motor_cmd(17, bytes([2]))
+            except MotorRejected:
+                failures = []
+                for wheel in (0,1):
+                    try:
+                        motor_cmd(17, bytes([wheel]))
+                    except RuntimeError as error:
+                        failures.append(str(error))
+                if failures:
+                    raise RuntimeError('底盘停车未获全部确认 · '+' / '.join(failures))
         finally:
             armed = False
 
@@ -665,7 +696,7 @@ def main():
                     try:
                         if enabled or manual_priority.is_set() or arm_lock.locked() or live.last_drive != (0,0):
                             raise RuntimeError('请先退出手动控制')
-                        if req['mode'] in ('follow','grab') and (not worker or not worker.is_alive()):
+                        if req['mode'] in ('follow','grab','cycle') and (not worker or not worker.is_alive()):
                             raise RuntimeError('请先启动识别画面')
                         if req.get('seq') is None or req['seq'] != probe or time.monotonic()-probe_at>2:
                             raise RuntimeError('控制确认已过期，取消任务')

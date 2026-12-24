@@ -17,3 +17,4 @@ id_ed25519*
 *.key
 .aka00-*
 config.local.json
+native/*.lib
