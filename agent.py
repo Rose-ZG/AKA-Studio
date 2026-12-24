@@ -15,6 +15,9 @@ import termios
 import threading
 import time
 
+from mission import Mission
+
+mission = None
 write_lock = threading.Lock()
 uart_lock = threading.Lock()
 stream_stop = threading.Event()
@@ -23,6 +26,7 @@ motor = None
 armed = False
 enabled = False
 arm_lock = threading.Lock()
+arm_priority = threading.Event()
 manual_priority = threading.Event()
 inference_busy = threading.Event()
 inference_gate = threading.Lock()
@@ -31,13 +35,15 @@ manual_ready.set()
 manual_epoch = 0
 
 # 与 akars/src/arm.rs 共用的 2 号夹爪实机标定脉宽。
-GRIPPER_OPEN_PULSE = 1315
-GRIPPER_CLOSE_PULSE = 870
+# Current AKA-00 field calibration for the installed ZP10D gripper.
+# The historical 1315/870 pair does not describe this assembly's endpoints.
+GRIPPER_OPEN_PULSE = 1484
+GRIPPER_CLOSE_PULSE = 1051
 
 
 def begin_inference():
     with inference_gate:
-        if manual_priority.is_set():return False
+        if manual_priority.is_set() or arm_priority.is_set():return False
         inference_busy.set();return True
 
 
@@ -169,8 +175,7 @@ class LiveControl:
 
     def arm_loop(self):
         fd = None; targets = {}; previous = [0, 0, 0]
-        checkpoints = {}; feedback_at = 0; blocked = set()
-        last_tick = time.monotonic()
+        checkpoints = {}; due = {}; blocked = set()
         try:
             while not self.closed.is_set():
                 req = self.snapshot(); directions = req['joints']; now = time.monotonic()
@@ -183,37 +188,43 @@ class LiveControl:
                     except Exception:
                         arm_lock.release();raise
                 if fd is not None:
-                    dt = min(.08, max(0, now-last_tick))
                     for i, direction in enumerate(directions):
-                        if not direction and previous[i]:
-                            actual = self.position(fd, i)
-                            os.write(fd, ('#%03dP%04dT80!' % (i, actual)).encode())
-                            targets.pop(i, None);checkpoints.pop(i, None)
-                        if not direction or i in blocked:continue
-                        if i not in targets:
-                            actual = self.position(fd, i)
-                            targets[i] = float(actual);checkpoints[i] = (now, actual)
-                        if now-feedback_at >= .2:
-                            actual = self.position(fd, i)
-                            baseline_at, baseline = checkpoints[i]
-                            if now-baseline_at >= .7:
-                                if abs(actual-baseline) < 3 and abs(targets[i]-actual) > 20:
-                                    blocked.add(i)
-                                    os.write(fd, ('#%03dP%04dT80!' % (i, actual)).encode())
-                                    emit(type='error', text='ID %d 目标变化但位置无进展；停止长按，请检查负载与供电' % i)
-                                    continue
-                                checkpoints[i] = (now, actual)
-                            emit(type='joint_position', id=i, pulse=actual)
-                        # Recheck after serial reads: a released key must not send an old move.
+                        if previous[i] and direction != previous[i]:
+                            actual = self.position(fd,i)
+                            os.write(fd, ('#%03dP%04dT0080!' % (i,actual)).encode())
+                            targets.pop(i,None)
+                            due.pop(i,None)
+                        if not direction:
+                            blocked.discard(i)
+                            continue
+                        if i in blocked or now < due.get(i,0):continue
+                        actual = self.position(fd,i)
+                        emit(type='joint_position', id=i, pulse=actual)
                         if self.snapshot()['joints'][i] != direction:continue
-                        low, high = (GRIPPER_CLOSE_PULSE, GRIPPER_OPEN_PULSE) if i == 2 else (500, 2500)
-                        targets[i] = max(low, min(high, targets[i]+direction*req['speed']*dt))
-                        os.write(fd, ('#%03dP%04dT100!' % (i, round(targets[i]))).encode())
-                    if now-feedback_at >= .2:feedback_at = now
+                        if i not in targets:
+                            targets[i]=float(actual)
+                            checkpoints[i]=(now,actual)
+                        since,base=checkpoints[i]
+                        if now-since>=.8:
+                            if direction*(actual-base)<3 and direction*(targets[i]-actual)>20:
+                                blocked.add(i)
+                                os.write(fd, ('#%03dP%04dT0080!' % (i,actual)).encode())
+                                emit(type='error',text='ID %d 无进展 · 起点 %d / 实测 %d / 目标 %d，松键检查供电及负载' % (i,base,actual,targets[i]))
+                                continue
+                            checkpoints[i]=(now,actual)
+                        low,high=(GRIPPER_CLOSE_PULSE,GRIPPER_OPEN_PULSE) if i==2 else (500,2500)
+                        # Allow this segment to finish before sending a new target.
+                        duration=min(200,45000//req['speed'])
+                        lead=min(45, direction*(targets[i]-actual)+req['speed']*duration/1000)
+                        targets[i]=max(low,min(high,actual+direction*max(0,lead)))
+                        due[i]=time.monotonic()+duration/1000
+                        target=round(targets[i])
+                        if target==actual:continue
+                        cmd=('#%03dP%04dT%04d!' % (i,target,duration)).encode()
+                        if os.write(fd,cmd)!=len(cmd):raise RuntimeError('指令写入不完整')
                     previous = list(directions)
                     if not any(directions):
                         os.close(fd);fd = None;arm_lock.release();targets.clear()
-                last_tick = now
                 self.closed.wait(.05)
         except Exception as error:
             with self.lock:
@@ -226,7 +237,7 @@ class LiveControl:
                     if previous[i]:
                         try:
                             actual = self.position(fd, i)
-                            os.write(fd, ('#%03dP%04dT80!' % (i, actual)).encode())
+                            os.write(fd, ('#%03dP%04dT0080!' % (i, actual)).encode())
                         except Exception:pass
                 os.close(fd);arm_lock.release()
 
@@ -312,6 +323,10 @@ def motor_cmd(c, payload=b''):
                 break
     if len(data) < 5 or data[:2] != b'\xaa\x55' or len(data) != data[3] + 5 or functools.reduce(int.__xor__, data[2:], 0):
         raise RuntimeError('Motor reply timeout or invalid checksum')
+    if c == 0x22:
+        if data[2] != c or data[3] != 8:
+            raise RuntimeError('编码器回包格式异常')
+        return struct.unpack('>ii', data[4:-1])
     if c in (0x21, 0x32):
         if data[2] != 0x91 or len(data[4:-1]) != 7:
             raise RuntimeError('Motor returned an invalid status frame')
@@ -410,10 +425,12 @@ def infer_frames(root, env, incoming, outgoing, halt, processes, inference_hz):
     try:
         with tempfile.TemporaryDirectory(prefix='aka-detect-') as temp:
             while not halt.is_set():
-                if manual_priority.is_set():
+                if manual_priority.is_set() or arm_priority.is_set():
                     halt.wait(.05);continue
                 try:frame_id, captured_at, jpeg = incoming.get(timeout=.2)
                 except queue.Empty:continue
+                if mission and mission.active and (mission.moving.is_set() or time.monotonic()-captured_at>.15):
+                    continue
                 if not begin_inference():continue
                 try:
                     if process is None and os.path.isfile(worker):
@@ -460,6 +477,8 @@ def infer_frames(root, env, incoming, outgoing, halt, processes, inference_hz):
                         result = dict(frame_id=frame_id, boxes=boxes,
                                       ms=round((time.monotonic()-before)*1000))
                     if not halt.is_set():
+                        if mission and mission.active and not manual_priority.is_set():
+                            mission.latest = (captured_at, result['boxes'], 640, 480)
                         result['captured_at'] = captured_at
                         put_latest(outgoing, result)
 
@@ -490,7 +509,7 @@ def write_video_packet(sink, packet):
         stream_stop.wait(.002 if written else .005)
 
 
-def video(root, detect, fps=15, binary=False, inference_hz=1, fifo=None):
+def video(root, detect, fps=15, binary=False, inference_hz=1, fifo=None, stream=None):
     processes = {}
     halt = threading.Event()
     incoming, outgoing = queue.Queue(1), queue.Queue(1)
@@ -532,14 +551,16 @@ def video(root, detect, fps=15, binary=False, inference_hz=1, fifo=None):
                 continue
             frame_id += 1; last = now
             if detect:
+                if mission and mission.active and (width,height)!=(640,480):
+                    mission.cancel.set()
                 put_latest(incoming, (frame_id, now, jpeg))
                 try:
                     detection = outgoing.get_nowait()
                 except queue.Empty:
                     pass
             age = now-detection['captured_at'] if detection else None
-            paused = manual_priority.is_set()
-            data = dict(type='frame', detect_paused=paused, frame_id=frame_id,
+            paused = manual_priority.is_set() or arm_priority.is_set()
+            data = dict(type='frame', stream=stream, detect_paused=paused, frame_id=frame_id,
                  width=width, height=height, boxes=detection['boxes'] if detection and age<2 and not paused else [],
                  detect_age=age, infer_ms=detection['ms'] if detection else None,
                  detect_frame_id=detection['frame_id'] if detection else None,
@@ -551,13 +572,19 @@ def video(root, detect, fps=15, binary=False, inference_hz=1, fifo=None):
                     write_video_packet(sink, header+jpeg)
                 else:
                     with write_lock:
-                        sys.stdout.buffer.write(header+jpeg);sys.stdout.buffer.flush()
+                        pending=memoryview(header+jpeg)
+                        while pending:
+                            n=sys.stdout.buffer.write(pending)
+                            if not n:raise BrokenPipeError('SSH video write failed')
+                            pending=pending[n:]
+                        sys.stdout.buffer.flush()
             else:
                 emit(jpeg=base64.b64encode(jpeg).decode(), **data)
             stream_stop.wait(.01)
     except Exception as error:
         emit(type='error', text='Video: ' + str(error))
     finally:
+        if mission and mission.active:mission.cancel.set()
         halt.set()
         if sink:sink.close()
         if frames is not None:
@@ -603,10 +630,13 @@ def read_arm_positions():
 
 
 def main():
+    global mission
+    mission = Mission(sys.modules.get(__name__))
     global motor, armed, drive_at, enabled
     worker = None
     video_directory = None
     video_pipe = None
+    probe,probe_at=None,0
     video_only = '--video-only' in sys.argv
     live = None if video_only else LiveControl()
     if live:
@@ -620,7 +650,32 @@ def main():
                 cmd = req['cmd']
                 if video_only and cmd not in ('video', 'video_stop', 'ping'):
                     raise ValueError('Video channel cannot control actuators')
+                if cmd == 'mission_stop':
+                    mission.cancel.set()
+                    continue
+                if cmd == 'mission_beat':
+                    mission.beat = time.monotonic()
+                    continue
+                if mission.active:
+                    if cmd in ('stop','disable','video_stop'):
+                        mission.cancel.set()
+                    if cmd not in ('ping','video_stop'):
+                        continue
+                if cmd == 'mission':
+                    try:
+                        if enabled or manual_priority.is_set() or arm_lock.locked() or live.last_drive != (0,0):
+                            raise RuntimeError('请先退出手动控制')
+                        if req['mode'] in ('follow','grab') and (not worker or not worker.is_alive()):
+                            raise RuntimeError('请先启动识别画面')
+                        if req.get('seq') is None or req['seq'] != probe or time.monotonic()-probe_at>2:
+                            raise RuntimeError('控制确认已过期，取消任务')
+                        probe=None
+                        mission.start(req['mode'], int(req['area']), int(req['center']))
+                    except Exception as error:
+                        emit(type='mission',done=True,text=str(error))
+                    continue
                 if cmd == 'ping':
+                    probe,probe_at=req.get('seq'),time.monotonic()
                     emit(type='pong', seq=req.get('seq', 0))
                     continue
                 elif cmd == 'manual_priority':
@@ -630,7 +685,7 @@ def main():
                         video_directory = tempfile.mkdtemp(prefix='aka-video-', dir='/tmp')
                         video_pipe = video_directory+'/frames.fifo'
                         os.mkfifo(video_pipe, 0o600)
-                    emit(type='video_channel', path=video_pipe)
+                    emit(type='video_channel', path=video_pipe, seq=req.get('seq'))
                 elif cmd == 'control':
                     live.update(req)
                     continue
@@ -642,7 +697,7 @@ def main():
                     if worker and worker.is_alive():
                         raise RuntimeError('Stop existing video first')
                     stream_stop.clear()
-                    worker = threading.Thread(target=video, args=(req['root'], bool(req.get('detect', True)), req.get('fps', 15), req.get('binary', False), req.get('inference_hz', 1), video_pipe), daemon=True)
+                    worker = threading.Thread(target=video, args=(req['root'], bool(req.get('detect', True)), req.get('fps', 15), req.get('binary', False), req.get('inference_hz', 1), video_pipe, req.get('stream')), daemon=True)
                     worker.start()
                 elif cmd in ('enable', 'disable', 'drive', 'stop'):
                     with uart_lock:
@@ -683,8 +738,8 @@ def main():
                     i, p, ms = int(req['id']), int(req['pulse']), int(req['ms'])
                     if i not in (0, 1, 2) or not 1000 <= ms <= 5000:
                         raise ValueError('Invalid servo parameters')
-                    if i == 2 and not 870 <= p <= 1315:
-                        raise ValueError('Gripper pulse must be 870..1315')
+                    if i == 2 and not GRIPPER_CLOSE_PULSE <= p <= GRIPPER_OPEN_PULSE:
+                        raise ValueError('Gripper pulse must be 1051..1484')
                     if i != 2 and not 500 <= p <= 2500:
                         raise ValueError('Servo pulse must be 500..2500')
                     fd = uart('/dev/ttyS2')
@@ -698,6 +753,8 @@ def main():
             except Exception as e:
                 emit(type='error', text=str(e))
     finally:
+        mission.cancel.set()
+        if mission.thread:mission.thread.join(1.4)
         if live:live.close()
         stream_stop.set()
         if worker and worker.is_alive():

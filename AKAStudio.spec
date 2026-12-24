@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
 
-resources = [('agent.py', '.'), ('logo.ico', '.'), ('starry_wifi.py', '.')]
+resources = [('mission.py', '.'), ('agent.py', '.'), ('logo.ico', '.'), ('starry_wifi.py', '.')]
 if Path('aka-infer-worker').is_file():
     resources.append(('aka-infer-worker', '.'))
 for image in (Path('assets') / 'robot').glob('*'):

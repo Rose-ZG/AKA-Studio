@@ -1,5 +1,8 @@
 """AKA Studio — Windows Qt desktop console."""
 import base64
+import tempfile
+import importlib.util
+import marshal
 from collections import deque
 from types import SimpleNamespace
 import hashlib
@@ -35,8 +38,8 @@ def mix_keys(keys, speed):
 
 
 ARM_MAPPING = {'U':(0,-1),'J':(0,1),'I':(1,1),'K':(1,-1),'O':(2,1),'L':(2,-1)}
-GRIPPER_OPEN_PULSE = 1315
-GRIPPER_CLOSE_PULSE = 870
+GRIPPER_OPEN_PULSE = 1484
+GRIPPER_CLOSE_PULSE = 1051
 
 
 def arm_directions(keys):
@@ -77,6 +80,11 @@ class Window(QMainWindow):
         self.settings_timer.setSingleShot(True)
         self.settings_timer.setInterval(250)
         self.settings_timer.timeout.connect(self.save_connection_settings)
+        self.direct_video=False
+        self.direct_stream=None
+        self.handshake = None
+        self.video_token = None
+        self.mission_probe = None
         self.video_starting=False
         self.proc = None; self.video_proc = None; self.terminal = None; self.serial = None
         self.preflight = None; self.connect_cancelled = False; self.closing = False
@@ -109,6 +117,7 @@ class Window(QMainWindow):
         emergency = QPushButton('■  停止实时控制'); emergency.setObjectName('stop'); emergency.clicked.connect(self.stop_all); top.addWidget(emergency); rl.addLayout(top)
         self.pages = QStackedWidget(); rl.addWidget(self.pages)
         self.make_overview(); self.make_connection(); self.make_network(); self.make_control(); self.make_terminal()
+        self.mission_controls.append(self.enable)
         self.explorer=RobotExplorer();self.pages.addWidget(self.explorer)
         self.nav.currentRowChanged.connect(self.select_page); self.nav.setCurrentRow(0)
         layout.addWidget(right)
@@ -171,6 +180,43 @@ class Window(QMainWindow):
         self.arm_step=QSpinBox();self.arm_step.setRange(10,550);self.arm_step.setValue(120);self.arm_step.setSuffix(' 单位/秒')
         self.arm_keys.toggled.connect(self.arm_mode_changed)
         row.addWidget(QLabel('机械臂速度'));row.addWidget(self.arm_step);row.addStretch();b.addLayout(row)
+        row=QHBoxLayout()
+        self.mission_mode=None
+        self.mission_sent=False
+        self.mission_timer=QTimer(self)
+        self.mission_timer.setInterval(250)
+        self.mission_timer.timeout.connect(self.mission_tick)
+        self.follow_button=self.button('一键追球',lambda:self.begin_mission('follow'),True)
+        self.grab_button=self.button('追球并抓取',lambda:self.begin_mission('grab'))
+        self.fixed_button=self.button('原地下探',lambda:self.begin_mission('fixed'))
+        self.lift_button=self.button('夹取抬升',lambda:self.begin_mission('lift'))
+        self.drop_button=self.button('桶上松爪',lambda:self.begin_mission('drop'))
+        self.home_button=self.button('机械臂复位',lambda:self.begin_mission('home'))
+        self.lower_button=self.button('继续下探一步',lambda:self.begin_mission('lower'))
+        self.teach_button=self.button('记录抓球位',lambda:self.begin_mission('teach'))
+        self.mission_stop=self.button('停止任务',self.cancel_mission)
+        self.mission_stop.setEnabled(False)
+        self.mission_stop.setObjectName('stop')
+        self.aim_x=QSpinBox()
+        self.aim_x.setRange(180,340)
+        self.aim_x.setValue(220)
+        self.stop_area=QSpinBox()
+        self.stop_area.setRange(25,60)
+        self.stop_area.setSuffix('%')
+        self.stop_area.setValue(40)
+        self.mission_controls=[self.home_button,self.lower_button,self.teach_button,self.follow_button,self.grab_button,self.fixed_button,self.lift_button,self.drop_button,self.aim_x,self.stop_area,self.preview_enable,self.arm_keys,self.detect]
+        for item in (self.follow_button,self.grab_button,self.fixed_button,self.lift_button,self.drop_button,self.mission_stop):
+            row.addWidget(item)
+        row.addStretch()
+        b.addLayout(row)
+        row=QHBoxLayout()
+        for button in (self.home_button,self.lower_button,self.teach_button):row.addWidget(button)
+        row.addStretch()
+        for item in (QLabel('瞄准 X'),self.aim_x,QLabel('停车面积'),self.stop_area):
+            row.addWidget(item)
+        b.addLayout(row)
+        self.mission_status=QLabel('追球到位自动停车 · 投桶前请手动对准桶口')
+        b.addWidget(self.mission_status)
         keys=QHBoxLayout()
         pad=QGridLayout();pad.addWidget(self.keycap('W','前进'),0,1)
         for col,(key,caption) in enumerate([('A','左转'),('S','后退'),('D','右转')]):pad.addWidget(self.keycap(key,caption),1,col)
@@ -377,7 +423,7 @@ class Window(QMainWindow):
         copy.finished.connect(lambda code,status:self.worker_uploaded(code,copy))
         copy.errorOccurred.connect(lambda e:self.message('组件传输：'+copy.errorString()))
         self.connection.setText('●  正在传输常驻推理组件…')
-        copy.start('scp',['-P',str(self.port.value())]+args[3:-1]+[str(HERE/'aka-infer-worker'),args[-1]+':'+self.worker_remote])
+        copy.start('scp',['-O','-P',str(self.port.value())]+args[3:-1]+[str(HERE/'aka-infer-worker'),args[-1]+':'+self.worker_remote])
 
     def worker_uploaded(self,code,copy):
         if self.preflight is copy:self.preflight=None
@@ -389,15 +435,60 @@ class Window(QMainWindow):
     def launch_agent(self):
         if self.connect_cancelled or self.closing:return
         args=self.ssh_args()
+        code=(HERE/'agent.py').read_bytes().replace(b'from mission import Mission',(HERE/'mission.py').read_bytes())
+        # Compile locally to avoid StarryOS faults while parsing the full agent.
+        # Source fallback keeps boards with a different CPython ABI usable.
+        pyc=importlib.util.MAGIC_NUMBER + bytes(12) + marshal.dumps(compile(code,'agent.py','exec'))
+        self.agent_files=tempfile.TemporaryDirectory(prefix='studio-agent-')
+        self.agent_dir='/tmp/aka-'+os.urandom(10).hex()
+        files=[]
+        for ext,data in [('py',code),('pyc',pyc)]:
+            path=Path(self.agent_files.name)/('agent.'+ext)
+            path.write_bytes(data)
+            files.append(str(path))
+        self.agent_hashes=(hashlib.sha256(code).hexdigest(),hashlib.sha256(pyc).hexdigest())
+        check=QProcess(self)
+        self.preflight=check
+        def upload(rc,status):
+            if self.connect_cancelled or self.closing or rc:
+                self.preflight=None
+                self.message('临时目录创建失败或连接已取消')
+                return
+            copy=QProcess(self)
+            self.preflight=copy
+            copy.readyReadStandardError.connect(lambda:self.message(bytes(copy.readAllStandardError()).decode(errors='replace')))
+            copy.finished.connect(lambda rc,status:self.agent_uploaded(rc,args))
+            copy.start('scp',['-O','-P',args[2]]+args[3:-1]+files+[args[-1]+':'+self.agent_dir+'/'])
+        check.finished.connect(upload)
+        self.connection.setText('●  正在同步控制程序…')
+        check.start('ssh',args+['umask 077; mkdir '+self.agent_dir])
+
+    def agent_uploaded(self,rc,args):
+        self.agent_files.cleanup()
+        self.preflight=None
+        if self.connect_cancelled or self.closing:return
+        if rc:
+            self.connection.setText('●  控制程序传输失败')
+            return
         self.pending.clear();self.frame_times.clear();self.proc=QProcess(self)
         self.binary_frame=None
         self.proc.readyReadStandardOutput.connect(self.read_agent)
         self.proc.readyReadStandardError.connect(lambda:self.message(bytes(self.proc.readAllStandardError()).decode(errors='replace')) if self.proc else None)
         self.proc.finished.connect(self.disconnected)
         self.proc.errorOccurred.connect(lambda e:self.message('SSH process: '+str(e)))
-        source=base64.b64encode((HERE/'agent.py').read_bytes()).decode()
-        remote="umask 077; if test -f "+self.worker_remote+"; then chmod 700 "+self.worker_remote+" || exit 1; fi; d=$(mktemp -d /tmp/aka-studio.XXXXXX) || exit 1; trap 'rm -f \"$d/agent.py\"; rmdir \"$d\"' EXIT; IFS= read -r code; printf '%s' \"$code\" | base64 -d > \"$d/agent.py\" || exit 1; python3 -u \"$d/agent.py\" "+self.worker_remote
-        self.proc.started.connect(lambda:self.proc.write((source+'\n').encode()) if self.proc else None)
+        remote = """umask 077
+worker=%s
+if test -f "$worker"; then chmod 700 "$worker" || exit 1; fi
+d=%s
+trap 'rm -f "$d/agent.py" "$d/agent.pyc"; rmdir "$d"' EXIT
+cd "$d" || exit 1
+echo '%s  agent.py' | sha256sum -c - >/dev/null || exit 1
+echo '%s  agent.pyc' | sha256sum -c - >/dev/null || exit 1
+if test "$(python3 -c 'import sys;print(sys.implementation.cache_tag)')" = %s; then
+    python3 -u agent.pyc "$worker"
+else
+    python3 -u agent.py "$worker"
+fi""" % (self.worker_remote,self.agent_dir,*self.agent_hashes,shlex.quote(sys.implementation.cache_tag))
         self.proc.start('ssh',args+[remote]);self.connection.setText('●  正在连接…')
 
     def read_agent(self,source=None,video_channel=False):
@@ -417,21 +508,50 @@ class Window(QMainWindow):
             try:data=json.loads(line)
             except Exception:self.message(line.decode(errors='replace'));continue
             kind=data.get('type');text=data.get('text','')
-            if kind=='manual_ready':
+            if kind=='pong':
+                seq=data.get('seq')
+                if self.handshake and seq==self.handshake[0]:
+                    _,identity=self.handshake
+                    self.direct_video=identity.lower().startswith("starry")
+                    self.handshake=None
+                    self.ready=True
+                    self.connection.setText('●  SSH 已连接\n'+identity)
+                    self.message(identity+' · 双向通信正常')
+                elif self.mission_probe and seq==self.mission_probe and self.mission_mode:
+                    self.mission_probe=None
+                    self.mission_sent=True
+                    self.mission_ack=False
+                    self.mission_dispatch_time=time.monotonic()
+                    self.mission_status.setText('等待板端确认任务…')
+                    self.send(cmd='mission',mode=self.mission_mode,area=self.stop_area.value(),
+                              center=self.aim_x.value(),seq=seq)
+            elif kind=='mission':
+                self.mission_ack=True
+                self.mission_progress=time.monotonic()
+                self.message(text)
+                if data.get('done'):self.finish_mission(text)
+                else:self.mission_status.setText(text)
+            elif kind=='manual_ready':
                 if data.get('epoch')==self.manual_epoch:
                     self.manual_ready=True
                     self.control_status.setText('手动控制就绪 · 识别已暂停' if data.get('active') else '手动控制已停用 · 识别恢复')
             elif kind=='video_channel':
-                if not video_channel:self.open_video_channel(data.get('path',''))
+                if not video_channel and self.video_token and data.get('seq')==self.video_token:self.open_video_channel(data.get('path',''))
             elif kind=='control_ack':
                 sent=self.control_sent.pop(data.get('seq'),None)
                 if sent:self.control_status.setText('控制确认往返 %.0f ms · 不含机械运动时间'%((time.monotonic()-sent)*1000))
             elif kind=='joint_position':
                 self.joint_feedback=getattr(self,'joint_feedback',{})
                 self.joint_feedback[data['id']]=data['pulse']
+                self.control_status.setText('关节回读 · '+' / '.join('%s %s'%(name,self.joint_feedback.get(i,'—')) for i,name in enumerate(('大臂','中臂','夹爪'))))
             elif kind=='hello':
                 if video_channel:source.write((json.dumps(self.video_request)+'\n').encode())
-                else:self.ready=True;self.connection.setText('●  SSH 已连接\n'+text);self.message(text)
+                else:
+                    seq=os.urandom(12).hex()
+                    self.handshake=(seq,text)
+                    self.connection.setText('●  正在验证控制回包…')
+                    source.write((json.dumps(dict(cmd='ping',seq=seq))+'\n').encode())
+                    QTimer.singleShot(6000,lambda:self.verify_connection(source,seq))
             elif kind=='frame':
                 if 'length' in data:
                     if not 4<=data['length']<=2*1024*1024:
@@ -440,15 +560,21 @@ class Window(QMainWindow):
                 else:newest=data
             elif kind=='error':
                 self.message('错误 · '+text)
+                if (self.video_token or self.direct_stream) and text.startswith(('Video:', 'Stop existing video')):
+                    self.video_failed(text)
                 if self.vector:self.stop_drive()
                 if self.arm_held:self.stop_arm()
             elif kind!='ack':self.message(text)
-        if newest:self.display_frame(newest)
+        if newest and (not newest.get('stream') or newest['stream']==self.direct_stream):
+            self.display_frame(newest)
 
     def display_frame(self,data):
         pix=QPixmap()
         raw=data['jpeg_bytes'] if 'jpeg_bytes' in data else base64.b64decode(data['jpeg'])
         if not pix.loadFromData(raw):return
+        self.video_token=None
+        if self.mission_mode and not self.mission_sent and not self.mission_probe:
+            self.dispatch_mission()
         age=data.get('detect_age')
         if age is not None and age<2 and data.get('boxes'):
             painter=QPainter(pix);painter.setPen(QPen(QColor('#30d158'),2))
@@ -463,17 +589,24 @@ class Window(QMainWindow):
         fps=(len(self.frame_times)-1)/(now-self.frame_times[0]) if len(self.frame_times)>1 else 0
         status='%.1f FPS · %d × %d'%(fps,pix.width(),pix.height())
         if data.get('detect_paused'):
-            status+=' · 识别暂停 / 手动操作优先'
+            status+=' · 识别暂停 / 控制优先'
         elif self.detect.isChecked():
             status+=(' · 识别采样 %.1f 秒前 / %s ms'%(age,data.get('infer_ms')) if age is not None else ' · 模型加载中')
         self.frame_status.setText(status)
         if now-self.last_frame_log>3:
             self.message(data.get('text','实时预览')+' · '+status);self.last_frame_log=now
 
+    def verify_connection(self,process,seq):
+        if process is self.proc and self.handshake and seq==self.handshake[0]:
+            self.handshake=None
+            self.message('SSH 已启动但板端没有响应检测请求，请重新连接 SSH')
+            process.kill()
+
     def send(self,**data):
         if self.proc and self.ready:self.proc.write((json.dumps(data)+'\n').encode());return True
         self.message('请先连接 SSH');return False
     def disconnected(self,*args):
+        self.handshake=None
         self.ready=False
         self.stop_video()
         self.keys.clear();self.arm_held.clear()
@@ -483,38 +616,154 @@ class Window(QMainWindow):
         self.connect_cancelled=True
         if self.preflight:self.preflight.kill()
         self.stop_video()
-        if self.proc:self.stop_drive();self.stop_arm();self.proc.closeWriteChannel();QTimer.singleShot(1500,self.kill_agent)
+        if self.proc:self.stop_drive();self.stop_arm();self.proc.closeWriteChannel();QTimer.singleShot(1500,lambda p=self.proc:p.kill() if self.proc is p else None)
     def kill_agent(self):
         if self.proc:self.proc.kill()
+    def begin_mission(self, mode):
+        if not self.ready:
+            self.message('请先连接 SSH')
+            return
+        if self.mission_mode:
+            return
+        if self.enable.isChecked() or self.arm_keys.isChecked():
+            self.message('请取消手动底盘和机械臂控制后再启动')
+            return
+        if mode=='teach':
+            if QMessageBox.question(self,'记录抓球位','球心已在两指之间、指尖未碰桌面？确认后本次连接内按该路径自动夹球。')!=QMessageBox.Yes:return
+        if mode == 'drop':
+            if QMessageBox.question(self, '确认投桶', '已停车、夹爪位于桶口正上方且周围无人？确认后立即张开夹爪。') != QMessageBox.Yes:
+                return
+        elif mode in ('follow','grab') and (self.video_proc or self.video_starting or self.direct_stream) and not self.video_request.get('detect'):
+            self.message('请停止未启用识别的画面，再点一键追球')
+            return
+        self.mission_mode = mode
+        self.mission_sent = False
+        self.mission_started = time.monotonic()
+        self.mission_status.setText('等待实时画面…')
+        for control in self.mission_controls:
+            control.setEnabled(False)
+        self.mission_stop.setEnabled(True)
+        self.mission_timer.start()
+        if mode in ('drop','fixed','lift','home','lower','teach'):
+            self.dispatch_mission()
+        elif not self.video_proc and not self.video_starting and not self.direct_stream:
+            self.detect.setChecked(True)
+            self.start_video()
+
+    def dispatch_mission(self):
+        self.mission_probe=os.urandom(12).hex()
+        self.mission_dispatch_time=time.monotonic()
+        self.mission_status.setText('正在确认控制连接…')
+        self.send(cmd='ping',seq=self.mission_probe)
+
+    def mission_tick(self):
+        if not self.ready:
+            self.finish_mission('连接中断')
+        elif self.mission_probe and time.monotonic()-self.mission_dispatch_time>4:
+            self.message('控制通道无响应，未下发任务，请重新连接 SSH')
+            self.finish_mission('控制通道无响应，未下发任务，请重新连接 SSH')
+        elif self.mission_sent and not self.mission_ack and time.monotonic()-self.mission_dispatch_time>4:
+            self.cancel_mission()
+            self.message('任务未收到板端确认，已请求停止，请检查设备并重连 SSH')
+            self.mission_status.setText('任务未确认，已请求停止，请重连 SSH')
+        elif self.mission_sent and self.mission_ack and time.monotonic()-self.mission_progress>12:
+            self.cancel_mission()
+            self.message('超过 12 秒未收到任务进度，已请求停止，请检查设备')
+            self.mission_status.setText('任务进度超时，已请求停止')
+        elif time.monotonic()-self.mission_started > (110 if self.mission_sent else 12):
+            self.cancel_mission()
+        elif self.mission_sent:
+            self.send(cmd='mission_beat')
+
+    def cancel_mission(self):
+        if not self.mission_mode:
+            return
+        if self.ready and self.mission_sent:
+            self.send(cmd='mission_stop')
+        self.finish_mission('已请求停止，等待板端回报' if self.mission_sent else '已取消')
+
+    def finish_mission(self, text):
+        self.mission_probe=None
+        self.mission_timer.stop()
+        self.mission_mode = None
+        self.mission_sent = False
+        self.mission_status.setText(text)
+        for control in self.mission_controls:
+            control.setEnabled(True)
+        self.mission_stop.setEnabled(False)
+
     def start_video(self):
         if not self.ready:self.message('请先连接 SSH');return
-        if self.video_proc or self.video_starting:self.message('视频通道已打开，请先停止画面');return
+        if self.video_token:
+            self.message(self.frame_status.text())
+            return
+        if self.video_proc or self.direct_stream:
+            self.message('已有视频进程，请先停止画面')
+            return
+        if self.mission_mode and self.mission_mode not in ('grab','follow'):
+            self.message('机械臂任务期间不能启动视频')
+            return
         self.frame_times.clear();self.last_frame=0
         self.video_request=dict(cmd='video',root=self.root.text(),detect=self.detect.isChecked(),
-                                fps=int(self.video_fps.currentText().split()[0]),binary=True,inference_hz=1)
+                                fps=int(self.video_fps.currentText().split()[0]),binary=True,inference_hz=4 if self.mission_mode else 2)
         self.video_starting=True
-        self.send(cmd='video_channel');self.frame_status.setText('正在打开独立视频连接…')
+        self.video_token=os.urandom(12).hex()
+        self.video_since=time.monotonic()
+        if self.direct_video:
+            self.video_starting=False
+            self.direct_stream=self.video_token
+            self.video_request.update(fps=min(5,self.video_request['fps']),stream=self.direct_stream)
+            self.frame_status.setText('StarryOS 直传 · 等待相机首帧…')
+            self.send(**self.video_request)
+            return
+        self.send(cmd='video_channel',seq=self.video_token)
+        self.frame_status.setText('等待板端创建视频管道…')
 
     def open_video_channel(self,path):
         if not self.video_starting:return
         self.video_starting=False
         if not re.fullmatch(r'/tmp/aka-video-[A-Za-z0-9_-]+/frames\.fifo',path):
-            self.message('无效的视频通道路径');return
+            self.video_failed('无效的视频通道路径');return
+        self.frame_status.setText('视频管道已创建，等待相机首帧…')
+        self.video_since=time.monotonic()
         self.video_state=SimpleNamespace(pending=bytearray(),binary_frame=None)
         process=QProcess(self);self.video_proc=process
         request=dict(self.video_request)
         process.readyReadStandardOutput.connect(lambda:self.read_agent(process,True))
         process.readyReadStandardError.connect(lambda:self.message(bytes(process.readAllStandardError()).decode(errors='replace')))
         process.finished.connect(lambda *args:self.video_finished(process))
+        process.errorOccurred.connect(lambda error:self.video_failed('视频 SSH 启动失败 · '+process.errorString())
+                                      if self.video_proc is process and error==QProcess.FailedToStart else None)
         process.started.connect(lambda:self.send(**request) if self.video_proc is process else None)
         process.start('ssh',self.ssh_args()+['cat '+shlex.quote(path)])
 
+    def video_failed(self,reason):
+        self.stop_video()
+        self.frame_status.setText(reason)
+        self.message(reason)
+
     def video_finished(self,process):
-        if self.video_proc is process:self.video_proc=None;self.frame_status.setText('视频通道已停止 · 控制连接保持独立')
+        if self.video_proc is not process:return
+        self.video_proc=None
+        if self.ready:self.send(cmd='video_stop')
+        self.cancel_mission()
+        reason='视频 SSH 已退出，未收到首帧' if self.video_token else '视频通道已停止'
+        self.video_token=None
+        self.last_frame=0
+        self.frame_status.setText(reason)
+        self.message(reason)
 
     def stop_video(self):
+        self.cancel_mission()
         self.video_starting=False
+        self.video_token=None
+        self.last_frame=0
+        if self.direct_stream:
+            self.direct_stream=None
+            if self.ready:self.send(cmd='video_stop')
         process=self.video_proc
+        self.video_proc=None
+        self.frame_status.setText('视频已停止')
         if process:
             if self.ready:self.send(cmd='video_stop')
             process.closeWriteChannel()
@@ -524,6 +773,9 @@ class Window(QMainWindow):
         if self.pix:self.image.setPixmap(self.pix.scaled(self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
     def resizeEvent(self,event):super().resizeEvent(event);self.paint_frame()
     def frame_age(self):
+        if self.video_token and time.monotonic()-self.video_since>(6 if self.video_starting else 12):
+            self.video_failed('视频管道未响应，请重连 SSH' if self.video_starting else '相机首帧超时，请重新打开画面')
+            return
         if self.last_frame and time.monotonic()-self.last_frame>3:self.frame_status.setText('画面已过期 · 最后更新 %.0f 秒前'%(time.monotonic()-self.last_frame))
     def sync_manual_priority(self):
         if not self.ready:return
@@ -602,6 +854,7 @@ class Window(QMainWindow):
             if not self.arm_held:self.drive_timer.stop()
 
     def stop_all(self):
+        self.cancel_mission()
         self.arm_keys.setChecked(False);self.stop_arm();self.disable_drive()
 
     def changeEvent(self,e):
@@ -609,6 +862,7 @@ class Window(QMainWindow):
         if e.type()==e.Type.ActivationChange and not self.isActiveWindow() and hasattr(self,'drive_timer'):
             self.stop_drive();self.stop_arm()
     def move_arm(self):
+        if self.mission_mode:return
         if not self.ready:self.message('请先连接 SSH');return
         joint = self.joint.value(); pulse = self.pulse.value()
         if joint == 2:
@@ -709,6 +963,7 @@ class Window(QMainWindow):
                 self.apply_profile(text)
             except Exception as e:self.fail(str(e))
     def closeEvent(self,event):
+        self.cancel_mission()
         self.save_connection_settings()
         self.closing=True;self.connect_cancelled=True
         if self.boot_job and self.boot_job.isRunning():
@@ -718,8 +973,8 @@ class Window(QMainWindow):
         QApplication.instance().removeEventFilter(self)
         self.stop_drive();self.stop_arm();self.close_serial()
         if self.camera:self.camera.release()
-        self.stop_video()
         video_process=self.video_proc
+        self.stop_video()
         if video_process and not video_process.waitForFinished(2000):video_process.kill();video_process.waitForFinished(500)
         terminal, process = self.terminal, self.proc
         if terminal:terminal.kill();terminal.waitForFinished(1500)

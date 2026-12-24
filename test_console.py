@@ -121,6 +121,7 @@ class KeyboardUI(unittest.TestCase):
                  json.dumps({'type':'hello','text':'StarryOS'}).encode()+b'\n')
         class Reader:
             chunk=b''
+            def write(self,data):self.request=json.loads(data)
             def readAllStandardOutput(self):return self.chunk
         process=Reader();w.proc=process
         try:
@@ -128,6 +129,10 @@ class KeyboardUI(unittest.TestCase):
                 process.chunk=payload[offset:offset+3];w.read_agent()
             self.assertEqual(len(frames),1)
             self.assertEqual(frames[0]['jpeg_bytes'],raw)
+            self.assertFalse(w.ready)
+            self.assertEqual(process.request['cmd'],'ping')
+            process.chunk=json.dumps(dict(type='pong',seq=process.request['seq'])).encode()+b'\n'
+            w.read_agent()
             self.assertTrue(w.ready)
         finally:
             w.proc=None;w.ready=False;w.close()
@@ -245,3 +250,86 @@ class Profiles(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StartupTimeouts(unittest.TestCase):
+    def setUp(self):
+        from app import QApplication, Window
+        self.application=QApplication.instance() or QApplication([])
+        self.w=Window()
+        self.w.ready=True
+        self.sent=[]
+        self.w.send=lambda **kw:self.sent.append(kw)
+
+    def tearDown(self):
+        self.w.ready=False
+        self.w.close()
+
+    def test_no_pipe_response_allows_retry(self):
+        w=self.w
+        w.start_video()
+        first=w.video_token
+        w.video_since-=7
+        w.frame_age()
+        self.assertFalse(w.video_starting)
+        self.assertIsNone(w.video_token)
+        self.assertIn('未响应',w.frame_status.text())
+        w.start_video()
+        self.assertNotEqual(first,w.video_token)
+
+    def test_no_confirm_no_motion_even_after_late_pong(self):
+        from unittest.mock import Mock
+        w=self.w
+        w.begin_mission('fixed')
+        seq=w.mission_probe
+        self.assertEqual(self.sent,[dict(cmd='ping',seq=seq)])
+        w.mission_dispatch_time-=5
+        w.mission_tick()
+        self.assertIsNone(w.mission_mode)
+        pipe=Mock()
+        pipe.readAllStandardOutput.return_value=json.dumps(dict(type='pong',seq=seq)).encode()+b'\n'
+        w.read_agent(pipe)
+        self.assertEqual(len(self.sent),1)
+
+    def test_no_mission_ack_cancels(self):
+        from unittest.mock import Mock
+        w=self.w
+        w.begin_mission('fixed')
+        pipe=Mock()
+        pipe.readAllStandardOutput.return_value=json.dumps(dict(type='pong',seq=w.mission_probe)).encode()+b'\n'
+        w.read_agent(pipe)
+        self.assertEqual(self.sent[-1]['cmd'],'mission')
+        w.mission_dispatch_time-=5
+        w.mission_tick()
+        self.assertEqual(self.sent[-1]['cmd'],'mission_stop')
+        self.assertIsNone(w.mission_mode)
+
+    def test_starry_direct_stream_retry_and_late_frame(self):
+        from unittest.mock import Mock
+        w=self.w
+        w.direct_video=True
+        w.start_video()
+        first=w.direct_stream
+        self.assertEqual(self.sent[-1]['cmd'],'video')
+        self.assertLessEqual(self.sent[-1]['fps'],5)
+        w.video_since-=13
+        w.frame_age()
+        self.assertEqual(self.sent[-1]['cmd'],'video_stop')
+        w.start_video()
+        self.assertNotEqual(w.direct_stream,first)
+        pipe=Mock()
+        pipe.readAllStandardOutput.return_value=json.dumps(dict(type='frame',stream=first,length=4)).encode()+b'\n1234'
+        w.display_frame=Mock()
+        w.read_agent(pipe)
+        w.display_frame.assert_not_called()
+
+    def test_hung_joint_check(self):
+        import time
+        w=self.w
+        w.begin_mission('fixed')
+        w.mission_probe=None
+        w.mission_sent=w.mission_ack=True
+        w.mission_progress=time.monotonic()-13
+        w.mission_tick()
+        self.assertEqual(self.sent[-1]['cmd'],'mission_stop')
+        self.assertIsNone(w.mission_mode)

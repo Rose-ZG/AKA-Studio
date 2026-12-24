@@ -142,16 +142,16 @@ class LatestControl(unittest.TestCase):
         controller.update(dict(joints=[-1,1,1],speed=550))
         def write(fd,raw):
             writes.append(raw)
-            if sum(b'T100!' in x for x in writes)==3:
+            if sum(b'T0081!' in x for x in writes)==3:
                 controller.update(dict(joints=[0,0,0]))
-            if sum(b'T80!' in x for x in writes)==3:controller.closed.set()
+            if sum(b'T0080!' in x for x in writes)==3:controller.closed.set()
             return len(raw)
         with patch.object(agent.os,'write',side_effect=write),patch.object(agent.os,'close'):
             thread=threading.Thread(target=controller.arm_loop);thread.start();thread.join(2)
             controller.closed.set();thread.join(1)
         self.assertFalse(thread.is_alive())
-        self.assertEqual(sum(b'T100!' in x for x in writes),3)
-        self.assertTrue(all(b'P1500T80!' in x for x in writes if b'T80!' in x))
+        self.assertEqual(sum(b'T0081!' in x for x in writes),3)
+        self.assertTrue(all(b'P1500T0080!' in x for x in writes if b'T0080!' in x))
 
     def test_stalled_joint_stops_instead_of_advancing_targets_indefinitely(self):
         agent=load_agent();agent.configure_pinmux=lambda *args:None;agent.uart=lambda path:123
@@ -166,7 +166,7 @@ class LatestControl(unittest.TestCase):
             thread=threading.Thread(target=controller.arm_loop);thread.start();thread.join(2)
             controller.closed.set();thread.join(1)
         self.assertTrue(any('无进展' in x.get('text','') for x in errors))
-        self.assertTrue(any(b'P1500T80!' in x for x in writes))
+        self.assertTrue(any(b'P1500T0080!' in x for x in writes))
 
 
 if __name__=='__main__':unittest.main()
